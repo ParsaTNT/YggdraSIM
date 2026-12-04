@@ -329,6 +329,9 @@ class SimulatedSimCardEngine:
 
     def reset(self) -> None:
         """Soft-reset the card: clears all sub-module state, queues, and SCP03 session."""
+        # SGP.22 §5.7.16/.17 complete a REFRESH-gated state change on card
+        # reset, even when the terminal did not return a response.
+        self.sgp.complete_pending_profile_state_change(success=True)
         self.state.reset_counter += 1
         self.fs.reset()
         self.naa.reset()
@@ -618,7 +621,17 @@ class SimulatedSimCardEngine:
         if ins == 0x12 and (cla & 0x80):
             return self.toolkit.handle_fetch()
         if ins == 0x14 and (cla & 0x80):
-            return self.toolkit.handle_terminal_response(data)
+            result = self.toolkit.handle_terminal_response(data)
+            toolkit_state = self.state.toolkit
+            if (
+                toolkit_state.last_terminal_response_command_type == 0x01
+                and toolkit_state.last_terminal_response_matches_command
+            ):
+                result_code = toolkit_state.last_terminal_response_result_code
+                self.sgp.complete_pending_profile_state_change(
+                    success=result_code in (0x00, 0x01)
+                )
+            return result
         if ins == 0x70:
             return self._handle_manage_channel(p1, p2, le_value)
         return b"", 0x6D, 0x00
@@ -929,6 +942,13 @@ class SimulatedSimCardEngine:
             self.state.store_data_expected_block = 0
         before_snapshot = self._card_reread_snapshot()
         result = self.sgp.handle_store_data(normalized)
+        if self.sgp.has_pending_profile_state_change:
+            try:
+                self.toolkit.queue_refresh(source="sgp-profile-state-change")
+            except Exception:
+                failed_result = self.sgp.fail_pending_profile_state_change()
+                if failed_result is not None:
+                    result = failed_result
         self._maybe_queue_refresh_after_store_data(
             normalized,
             result,

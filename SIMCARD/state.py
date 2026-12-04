@@ -612,6 +612,9 @@ class SimToolkitState:
     terminal_eutran_secure_channel: bytes = b""
     envelope_history: list[bytes] = field(default_factory=list)
     last_terminal_response: bytes = b""
+    last_terminal_response_command_type: int = -1
+    last_terminal_response_result_code: int = -1
+    last_terminal_response_matches_command: bool = False
     bootstrap_initialized: bool = False
     active_proactive_command: bytes = b""
     next_command_number: int = 1
@@ -1082,6 +1085,9 @@ class SimCardState:
     # PSMO carries the rollbackFlag the eUICC remembers the previously
     # enabled Profile so it can revert on a successful ProfileRollback.
     previous_enabled_aid: str = ""
+    # SGP.22 §5.7.16/.17 restoration of the Operational Profile suspended
+    # while a Test Profile is enabled.
+    previous_operational_profile_aid: str = ""
     # SGP.32 §5.9.22 / §5.9.23 Emergency Profile bookkeeping. Tracks
     # whether the eCall feature is currently active (an Emergency
     # Profile is enabled) and which Profile to restore when the
