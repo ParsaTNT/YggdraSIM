@@ -93,6 +93,7 @@ class SgpLogic:
 
     def __init__(self, state: SimCardState, sim_eim_identity_path: str = "") -> None:
         self.state = state
+        self._pending_profile_state_change: tuple[str, str, int, str] | None = None
         self._sim_eim_identity_path_override = str(sim_eim_identity_path or "").strip()
         self._ci_certificate_der = b""
         self._ci_private_key = None
@@ -121,6 +122,35 @@ class SgpLogic:
 
     def reset(self) -> None:
         self.state.sgp_session = SimSgpSession()
+        self._pending_profile_state_change = None
+
+    def complete_pending_profile_state_change(self, *, success: bool) -> None:
+        """Commit a REFRESH-gated profile action after terminal response or reset."""
+        pending = self._pending_profile_state_change
+        self._pending_profile_state_change = None
+        if pending is None or success is False:
+            return
+        aid, new_state, operation, response_tag = pending
+        profile = next(
+            (entry for entry in self.state.profiles if entry.aid.upper() == aid.upper()),
+            None,
+        )
+        if profile is None:
+            self.state.profile_state_consistent = False
+            return
+        self._commit_profile_state_change(profile, new_state, operation, response_tag)
+
+    @property
+    def has_pending_profile_state_change(self) -> bool:
+        return self._pending_profile_state_change is not None
+
+    def fail_pending_profile_state_change(self) -> tuple[bytes, int, int] | None:
+        pending = self._pending_profile_state_change
+        self._pending_profile_state_change = None
+        if pending is None:
+            return None
+        _aid, _new_state, _operation, response_tag = pending
+        return tlv(response_tag, tlv("80", b"\x7f")), 0x90, 0x00
 
     def handle_store_data(self, payload: bytes) -> tuple[bytes, int, int]:
         """Handle STORE DATA (SGP.22 §3.1.1 / GP Card Spec v2.3 §11.11): accumulate and decode payloads."""
@@ -245,6 +275,64 @@ class SgpLogic:
         profile = self._resolve_profile_reference(payload)
         if profile is None:
             return tlv(response_tag, tlv("80", b"\x01")), 0x90, 0x00
+        refresh_flag = self._profile_refresh_flag(payload)
+        if refresh_flag is None:
+            return tlv(response_tag, tlv("80", b"\x7f")), 0x90, 0x00
+        current = next(
+            (entry for entry in self.state.profiles if entry.state == "enabled"),
+            None,
+        )
+        if new_state == "enabled":
+            if profile.state != "disabled":
+                return tlv(response_tag, tlv("80", b"\x02")), 0x90, 0x00
+            if current is not None and current is not profile:
+                if current.profile_class != "test" and self._profile_policy_forbids(current, 1):
+                    return tlv(response_tag, tlv("80", b"\x03")), 0x90, 0x00
+                if current.profile_class == "test" and profile.profile_class != "test":
+                    if profile.aid.upper() != self.state.previous_operational_profile_aid.upper():
+                        return tlv(response_tag, tlv("80", b"\x04")), 0x90, 0x00
+        elif profile.state != "enabled":
+            return tlv(response_tag, tlv("80", b"\x02")), 0x90, 0x00
+        elif profile.profile_class != "test" and self._profile_policy_forbids(profile, 1):
+            return tlv(response_tag, tlv("80", b"\x03")), 0x90, 0x00
+        if self.state.toolkit.active_proactive_command or self.state.pending_fetch_queue:
+            return tlv(response_tag, tlv("80", b"\x05")), 0x90, 0x00
+        if self._pending_profile_state_change is not None:
+            return tlv(response_tag, tlv("80", b"\x7f")), 0x90, 0x00
+        if refresh_flag:
+            self._pending_profile_state_change = (profile.aid, new_state, operation, response_tag)
+            return tlv(response_tag, tlv("80", b"\x00")), 0x90, 0x00
+        return self._commit_profile_state_change(profile, new_state, operation, response_tag)
+
+    @staticmethod
+    def _profile_refresh_flag(payload: bytes) -> bool | None:
+        raw = find_first_tlv(payload, "01")
+        if not raw:
+            return False
+        try:
+            _tag, value, _encoded, _next = read_tlv(raw, 0)
+        except ValueError:
+            return None
+        if value == b"\x00":
+            return False
+        if value == b"\x01":
+            return True
+        return None
+
+    @staticmethod
+    def _profile_policy_forbids(profile: SimProfileEntry, policy_id: int) -> bool:
+        image = profile.profile_image
+        policy = bytes(image.header_pol or b"") if image is not None else b""
+        byte_index, bit_index = divmod(policy_id, 8)
+        return byte_index < len(policy) and bool(policy[byte_index] & (0x80 >> bit_index))
+
+    def _commit_profile_state_change(
+        self,
+        profile: SimProfileEntry,
+        new_state: str,
+        operation: int,
+        response_tag: str,
+    ) -> tuple[bytes, int, int]:
         try:
             ensure_profile_state_snapshot(
                 str(self.state.profile_store_path or ""),
@@ -254,9 +342,19 @@ class SgpLogic:
             return tlv(response_tag, tlv("80", b"\x7f")), 0x90, 0x00
         previous_states = [(entry, str(entry.state)) for entry in self.state.profiles]
         previous_active_aid = str(self.state.active_profile_aid)
+        previous_operational_aid = str(self.state.previous_operational_profile_aid)
         previous_notifications = list(self.state.notifications)
         previous_notification_sequence = self.state.next_notification_seq
         if new_state == "enabled":
+            current_enabled = next(
+                (entry for entry in self.state.profiles if entry.state == "enabled"),
+                None,
+            )
+            if profile.profile_class == "test":
+                if current_enabled is not None and current_enabled.profile_class != "test":
+                    self.state.previous_operational_profile_aid = current_enabled.aid
+            elif current_enabled is not None and current_enabled.profile_class == "test":
+                self.state.previous_operational_profile_aid = ""
             for current in self.state.profiles:
                 if current is profile:
                     current.state = "enabled"
@@ -267,16 +365,40 @@ class SgpLogic:
             profile.state = new_state
             if self.state.active_profile_aid.upper() == profile.aid.upper():
                 self.state.active_profile_aid = ""
+            if profile.profile_class == "test":
+                previous_profile = next(
+                    (
+                        entry
+                        for entry in self.state.profiles
+                        if entry.aid.upper() == self.state.previous_operational_profile_aid.upper()
+                        and entry.state == "disabled"
+                        and entry.profile_class != "test"
+                    ),
+                    None,
+                )
+                self.state.previous_operational_profile_aid = ""
+                if previous_profile is not None:
+                    previous_profile.state = "enabled"
+                    self.state.active_profile_aid = previous_profile.aid
         try:
             rebuild_runtime_filesystem(self.state)
             self._enqueue_notification(operation=operation, profile=profile)
+            if new_state == "disabled" and profile.profile_class == "test" and self.state.active_profile_aid:
+                restored = next(
+                    entry
+                    for entry in self.state.profiles
+                    if entry.aid.upper() == self.state.active_profile_aid.upper()
+                )
+                self._enqueue_notification(operation=self.NOTIF_ENABLE, profile=restored)
             persisted = self._sync_profile_store()
+            self._sync_euicc_store()
         except Exception:
             persisted = False
         if persisted is False:
             for entry, state in previous_states:
                 entry.state = state
             self.state.active_profile_aid = previous_active_aid
+            self.state.previous_operational_profile_aid = previous_operational_aid
             self.state.notifications[:] = previous_notifications
             self.state.next_notification_seq = previous_notification_sequence
             try:
@@ -298,14 +420,41 @@ class SgpLogic:
         profile = self._resolve_profile_reference(payload)
         if profile is None:
             return tlv("BF33", tlv("80", b"\x01")), 0x90, 0x00
-        self._enqueue_notification(operation=self.NOTIF_DELETE, profile=profile)
-        if self.state.active_profile_aid.upper() == profile.aid.upper():
-            self.state.active_profile_aid = ""
-        self.state.profiles = [
-            current for current in self.state.profiles if current.aid.upper() != profile.aid.upper()
-        ]
-        rebuild_runtime_filesystem(self.state)
-        self._sync_profile_store()
+        if profile.state != "disabled":
+            return tlv("BF33", tlv("80", b"\x02")), 0x90, 0x00
+        if self._profile_policy_forbids(profile, 2):
+            return tlv("BF33", tlv("80", b"\x03")), 0x90, 0x00
+        previous_profiles = list(self.state.profiles)
+        previous_active_aid = str(self.state.active_profile_aid)
+        previous_operational_aid = str(self.state.previous_operational_profile_aid)
+        previous_notifications = list(self.state.notifications)
+        previous_notification_sequence = self.state.next_notification_seq
+        try:
+            self._enqueue_notification(operation=self.NOTIF_DELETE, profile=profile)
+            if self.state.active_profile_aid.upper() == profile.aid.upper():
+                self.state.active_profile_aid = ""
+            self.state.profiles = [
+                current for current in self.state.profiles if current.aid.upper() != profile.aid.upper()
+            ]
+            if self.state.previous_operational_profile_aid.upper() == profile.aid.upper():
+                self.state.previous_operational_profile_aid = ""
+            rebuild_runtime_filesystem(self.state)
+            persisted = self._sync_profile_store()
+            self._sync_euicc_store()
+        except Exception:
+            persisted = False
+        if persisted is False:
+            self.state.profiles = previous_profiles
+            self.state.active_profile_aid = previous_active_aid
+            self.state.previous_operational_profile_aid = previous_operational_aid
+            self.state.notifications[:] = previous_notifications
+            self.state.next_notification_seq = previous_notification_sequence
+            try:
+                rebuild_runtime_filesystem(self.state)
+            except Exception:
+                self.state.profile_state_consistent = False
+            self._sync_profile_store()
+            return tlv("BF33", tlv("80", b"\x7f")), 0x90, 0x00
         return tlv("BF33", tlv("80", b"\x00")), 0x90, 0x00
 
     def _handle_add_eim(self, payload: bytes, response_tag: str) -> tuple[bytes, int, int]:
@@ -1124,6 +1273,8 @@ class SgpLogic:
                     self.state.active_profile_aid = ""
                 if self.state.previous_enabled_aid not in surviving_aids:
                     self.state.previous_enabled_aid = ""
+                if self.state.previous_operational_profile_aid not in surviving_aids:
+                    self.state.previous_operational_profile_aid = ""
                 for profile in removed:
                     self._enqueue_notification(
                         operation=self.NOTIF_DELETE,

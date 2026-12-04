@@ -212,6 +212,9 @@ class ToolkitLogic:
         toolkit.terminal_capabilities.clear()
         toolkit.envelope_history.clear()
         toolkit.last_terminal_response = b""
+        toolkit.last_terminal_response_command_type = -1
+        toolkit.last_terminal_response_result_code = -1
+        toolkit.last_terminal_response_matches_command = False
         toolkit.bootstrap_initialized = False
         toolkit.active_proactive_command = b""
         toolkit.next_command_number = 1
@@ -335,6 +338,19 @@ class ToolkitLogic:
         normalized = bytes(payload or b"")
         toolkit.last_terminal_response = normalized
         active = bytes(toolkit.active_proactive_command or b"")
+        command_fields = self._parse_proactive_command(active) if active else None
+        response_fields = self._parse_terminal_response(normalized)
+        toolkit.last_terminal_response_command_type = (
+            int(command_fields.get("command_type", -1)) if command_fields is not None else -1
+        )
+        toolkit.last_terminal_response_result_code = int(
+            response_fields.get("result_code", -1)
+        )
+        toolkit.last_terminal_response_matches_command = bool(
+            command_fields is not None
+            and response_fields.get("command_details_tlv")
+            == command_fields.get("command_details_tlv")
+        )
         if len(active) > 0:
             self._apply_terminal_response(active, normalized)
         toolkit.active_proactive_command = b""

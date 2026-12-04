@@ -218,6 +218,9 @@ def _serialize_state(state: SimCardState) -> dict[str, Any]:
             "smdp_address": str(state.immediate_enable_smdp_address),
         },
         "previous_enabled_aid": str(state.previous_enabled_aid).strip().upper(),
+        "previous_operational_profile_aid": str(
+            state.previous_operational_profile_aid
+        ).strip().upper(),
         "emergency_profile": {
             "active": bool(state.emergency_profile_active),
             "pre_aid": str(state.emergency_pre_aid).strip().upper(),
@@ -490,6 +493,14 @@ def apply_euicc_state_payload(
     if "previous_enabled_aid" in payload:
         state.previous_enabled_aid = str(
             payload.get("previous_enabled_aid", state.previous_enabled_aid) or ""
+        ).strip().upper()
+    if "previous_operational_profile_aid" in payload:
+        state.previous_operational_profile_aid = str(
+            payload.get(
+                "previous_operational_profile_aid",
+                state.previous_operational_profile_aid,
+            )
+            or ""
         ).strip().upper()
 
     toolkit = payload.get("toolkit")
