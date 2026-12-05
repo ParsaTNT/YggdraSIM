@@ -345,15 +345,22 @@ class SgpLogic:
         previous_operational_aid = str(self.state.previous_operational_profile_aid)
         previous_notifications = list(self.state.notifications)
         previous_notification_sequence = self.state.next_notification_seq
+        current_enabled_profile: SimProfileEntry | None = None
         if new_state == "enabled":
-            current_enabled = next(
+            current_enabled_profile = next(
                 (entry for entry in self.state.profiles if entry.state == "enabled"),
                 None,
             )
             if profile.profile_class == "test":
-                if current_enabled is not None and current_enabled.profile_class != "test":
-                    self.state.previous_operational_profile_aid = current_enabled.aid
-            elif current_enabled is not None and current_enabled.profile_class == "test":
+                if (
+                    current_enabled_profile is not None
+                    and current_enabled_profile.profile_class != "test"
+                ):
+                    self.state.previous_operational_profile_aid = current_enabled_profile.aid
+            elif (
+                current_enabled_profile is not None
+                and current_enabled_profile.profile_class == "test"
+            ):
                 self.state.previous_operational_profile_aid = ""
             for current in self.state.profiles:
                 if current is profile:
@@ -382,6 +389,11 @@ class SgpLogic:
                     self.state.active_profile_aid = previous_profile.aid
         try:
             rebuild_runtime_filesystem(self.state)
+            if current_enabled_profile is not None and current_enabled_profile is not profile:
+                self._enqueue_notification(
+                    operation=self.NOTIF_DISABLE,
+                    profile=current_enabled_profile,
+                )
             self._enqueue_notification(operation=operation, profile=profile)
             if new_state == "disabled" and profile.profile_class == "test" and self.state.active_profile_aid:
                 restored = next(
