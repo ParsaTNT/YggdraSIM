@@ -103,7 +103,8 @@ def test_reset_completes_refresh_gated_profile_switch(
 
     assert _states(engine) == ["disabled", "enabled"]
     assert [(entry.operation, entry.aid) for entry in engine.state.notifications] == [
-        (engine.sgp.NOTIF_ENABLE, TARGET_AID)
+        (engine.sgp.NOTIF_DISABLE, SOURCE_AID),
+        (engine.sgp.NOTIF_ENABLE, TARGET_AID),
     ]
 
 
@@ -161,6 +162,7 @@ def test_disabling_test_profile_restores_prior_operational_profile(
     assert response == (bytes.fromhex("BF3203800100"), 0x90, 0x00)
     assert _states(engine) == ["enabled", "disabled"]
     assert [(entry.operation, entry.aid) for entry in engine.state.notifications] == [
+        (engine.sgp.NOTIF_DISABLE, SOURCE_AID),
         (engine.sgp.NOTIF_ENABLE, TARGET_AID),
         (engine.sgp.NOTIF_DISABLE, TARGET_AID),
         (engine.sgp.NOTIF_ENABLE, SOURCE_AID),
