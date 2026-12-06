@@ -782,7 +782,7 @@ class LocalAccessSessionTests(unittest.TestCase):
             self.assertEqual(hex_path.read_text(encoding="ascii").strip(), "A00100")
             self.assertEqual(list(Path(profile_dir).iterdir()), [])
 
-    def test_local_shell_enable_profile_auto_disables_active_profile(self):
+    def test_local_shell_enable_profile_switches_atomically(self):
         shell = LocalAccessShell()
         calls = []
         shell.session = SimpleNamespace(
@@ -820,18 +820,10 @@ class LocalAccessSessionTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as output:
             shell._cmd_enable_profile(["8901000000000000002"])
 
-        # The shared profile-action helpers normalise both the
-        # auto-disable and the enable call to the canonical metadata
-        # identifier (AID first, ICCID fallback). Operators still type
-        # the ICCID — resolution happens inside the helpers.
-        self.assertEqual(
-            calls,
-            [
-                ("disable", "A0000005591010FFFFFFFF8900001100"),
-                ("enable", "A0000005591010FFFFFFFF8900001200"),
-            ],
-        )
-        self.assertIn("auto-disabling active profile", output.getvalue())
+        # A routine enable is one atomic ES10c.EnableProfile call. The
+        # eUICC implicitly disables the prior profile on success.
+        self.assertEqual(calls, [("enable", "A0000005591010FFFFFFFF8900001200")])
+        self.assertNotIn("auto-disabling active profile", output.getvalue())
 
     def test_local_shell_enable_profile_refuses_auto_disable_when_ppr1_forbids_disable(self):
         shell = LocalAccessShell()

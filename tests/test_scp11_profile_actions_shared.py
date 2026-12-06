@@ -5,8 +5,8 @@
 
 The shared helpers underpin the harmonised ENABLE / DISABLE / DELETE
 contract used by the SCP11 shells (eSIM Management, Local SMDP+, Local
-eIM). The tests below pin down the auto-disable
-sequencing, idempotency short-circuits, and PPR1 guard so we don't
+eIM). The tests below pin down atomic enable sequencing, idempotency
+short-circuits, and the PPR1 guard so we don't
 regress the cross-shell behaviour an operator now relies on.
 
 References:
@@ -153,7 +153,7 @@ class TestRowHelpers:
 
 
 class TestRunEnableProfile:
-    """``run_enable_profile`` sequencing + auto-disable logic."""
+    """``run_enable_profile`` atomic sequencing and policy checks."""
 
     def test_short_circuits_when_target_already_enabled(self) -> None:
         rec = _Recorder()
@@ -163,7 +163,7 @@ class TestRunEnableProfile:
         assert rec.calls == []
         assert any("already enabled" in m for m in rec.info_messages)
 
-    def test_auto_disables_active_then_enables_target(self) -> None:
+    def test_enables_target_atomically_when_another_profile_is_active(self) -> None:
         rec = _Recorder()
         rows = [
             FakeProfile(iccid="111F", nickname="A", state="ENABLED"),
@@ -171,7 +171,7 @@ class TestRunEnableProfile:
         ]
         ok = profile_actions.run_enable_profile(_adapter_from_recorder(rec), rows, "222F")
         assert ok is True
-        assert rec.calls == [("disable", "111F"), ("enable", "222F")]
+        assert rec.calls == [("enable", "222F")]
 
     def test_aborts_when_policy_refuses_auto_disable(self) -> None:
         rec = _Recorder()
@@ -187,16 +187,15 @@ class TestRunEnableProfile:
         assert ok is False
         assert rec.calls == []
 
-    def test_aborts_when_auto_disable_card_command_fails(self) -> None:
-        rec = _Recorder(disable_ok=False)
+    def test_enable_failure_does_not_issue_a_separate_disable(self) -> None:
+        rec = _Recorder(enable_ok=False)
         rows = [
             FakeProfile(iccid="111F", nickname="A", state="ENABLED"),
             FakeProfile(iccid="222F", nickname="B", state="DISABLED"),
         ]
         ok = profile_actions.run_enable_profile(_adapter_from_recorder(rec), rows, "222F")
         assert ok is False
-        assert rec.calls == [("disable", "111F")]
-        assert any("auto-disable" in m for m in rec.error_messages)
+        assert rec.calls == [("enable", "222F")]
 
     def test_enables_directly_when_no_active_profile(self) -> None:
         rec = _Recorder()
