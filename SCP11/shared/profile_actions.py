@@ -6,8 +6,8 @@
 
 The eSIM Management, Local SMDP+, and Local eIM shells all expose the
 same ``ENABLE-PROFILE`` / ``DISABLE-PROFILE`` / ``DELETE-PROFILE`` family of
-commands. Without a shared helper, the safety semantics — auto-disabling the
-currently-active profile before enabling a new one, auto-disabling an
+commands. Without a shared helper, the safety semantics — atomically enabling
+a target profile, auto-disabling an
 enabled profile before deleting it, short-circuiting no-op transitions —
 drift between the shells. This module factors the contract so every shell
 calls into the same routine and operators see the same behaviour regardless
@@ -43,12 +43,12 @@ class ProfileActionAdapter:
     Each callable returns a truthy value (``True`` or a response payload)
     when the underlying ES10 command was accepted by the card, falsy
     (``False`` / ``None``) when it failed. The action helpers below treat
-    a falsy return as a hard stop and abort the rest of the sequence so
-    we never proceed with (e.g.) a delete after a failed auto-disable.
+    a falsy return as a hard stop and abort any subsequent steps.
 
-    ``policy_allow_auto_disable`` lets a shell veto an auto-disable based
-    on PPR rules (``ppr1-disable-not-allowed``). When the callback
-    returns ``False`` the helper aborts without attempting the disable.
+    ``policy_allow_auto_disable`` lets a shell reject an enable attempt
+    early when PPR rules prohibit disabling the active profile
+    (``ppr1-disable-not-allowed``). EnableProfile itself performs the
+    switch atomically; the helper never issues a separate disable first.
 
     """
 
@@ -159,7 +159,7 @@ def run_enable_profile(
     profiles: list[Any],
     identifier: str,
 ) -> bool:
-    """Enable ``identifier`` after auto-disabling the active profile.
+    """Enable ``identifier`` with one atomic ES10c.EnableProfile call.
 
     Sequence:
 
@@ -167,12 +167,10 @@ def run_enable_profile(
        profile that is already ENABLED, short-circuit with an info
        message — the operator's intent is already met.
     2. Look up the currently ENABLED profile (excluding the target).
-       When one exists, ask the policy callback whether the auto-disable
-       is allowed (PPR1 guard). If denied, abort.
-    3. Issue ``DisableProfile`` against the active profile. Abort on
-       failure (we don't want to leave the card in a wedged state where
-       the caller assumes the target was enabled but it wasn't).
-    4. Issue ``EnableProfile`` against the target.
+       When one exists, ask the policy callback whether the active
+       profile permits disabling (PPR1 guard). If denied, abort.
+    3. Issue ``EnableProfile`` once against the target. The eUICC
+       implicitly disables the active profile atomically on success.
 
     Returns ``True`` when the target ends up ENABLED at the end of the
     sequence (or already was). ``False`` when any step failed.
@@ -190,17 +188,6 @@ def run_enable_profile(
         if adapter.policy_allow_auto_disable is not None:
             if adapter.policy_allow_auto_disable(active, target) is False:
                 return False
-        adapter.info(
-            "[*] EnableProfile: auto-disabling active profile "
-            f"{adapter.describe_profile(active)}."
-        )
-        disable_response = adapter.disable_profile(adapter.profile_identifier(active))
-        if not _is_success(disable_response):
-            adapter.error(
-                "[!] EnableProfile: auto-disable of "
-                f"{adapter.describe_profile(active)} failed; aborting."
-            )
-            return False
 
     enable_target = identifier if target is None else adapter.profile_identifier(target)
     enable_response = adapter.enable_profile(enable_target)

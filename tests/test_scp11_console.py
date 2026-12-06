@@ -324,7 +324,7 @@ class SCP11ConsoleStatusDecodeTests(unittest.TestCase):
         self.assertEqual(payload["es9_base_url"], "https://persist.example.com")
         self.assertIn("runtime state", output.getvalue())
 
-    def test_enable_profile_auto_disables_current_enabled_profile(self):
+    def test_enable_profile_switches_with_one_atomic_enable_command(self):
         profiles = [
             console_module.ProfileMetadataView(
                 iccid="8901000000000000001",
@@ -363,7 +363,6 @@ class SCP11ConsoleStatusDecodeTests(unittest.TestCase):
         self.assertEqual(
             executed,
             [
-                ((self.console.TAG_AID, "A0000005591010FFFFFFFF8900001100"), self.console.TAG_DISABLE_PROFILE, "DisableProfile"),
                 ((self.console.TAG_ICCID, "981000000000000000F2"), self.console.TAG_ENABLE_PROFILE, "EnableProfile"),
             ],
         )

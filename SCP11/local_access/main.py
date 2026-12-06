@@ -202,7 +202,7 @@ _COMMAND_DOCS = {
     },
     "ENABLE-PROFILE": {
         "usage": "ENABLE-PROFILE <id>",
-        "summary": "Enable the target profile and auto-disable the current active profile.",
+        "summary": "Enable the target profile through one atomic EnableProfile command.",
     },
     "DISABLE-PROFILE": {
         "usage": "DISABLE-PROFILE <id>",

@@ -1996,16 +1996,6 @@ class SCP11Console:
         if active_profile is not None:
             if self._allow_auto_disable_for_enable(active_profile, target_metadata) is False:
                 return
-            print(
-                f"{self._style.yellow}[*] EnableProfile: auto-disabling active profile "
-                f"{self._describe_profile_metadata(active_profile)}.{self._style.end}"
-            )
-            if self._execute_profile_state_command(
-                self._profile_metadata_to_resolved(active_profile),
-                self.TAG_DISABLE_PROFILE,
-                "DisableProfile",
-            ) is False:
-                return
 
         self._execute_profile_state_command(resolved, self.TAG_ENABLE_PROFILE, "EnableProfile")
 
@@ -2060,16 +2050,6 @@ class SCP11Console:
         active_profile = self._find_enabled_profile(profiles, exclude_profile=target_metadata)
         if active_profile is not None:
             if self._allow_auto_disable_for_enable(active_profile, target_metadata) is False:
-                return False
-            print(
-                f"{self._style.yellow}[*] EnableProfile: auto-disabling active profile "
-                f"{self._describe_profile_metadata(active_profile)}.{self._style.end}"
-            )
-            if self._execute_profile_state_command(
-                self._profile_metadata_to_resolved(active_profile),
-                self.TAG_DISABLE_PROFILE,
-                "DisableProfile",
-            ) is False:
                 return False
         return self._execute_profile_state_command(resolved, self.TAG_ENABLE_PROFILE, "EnableProfile")
 

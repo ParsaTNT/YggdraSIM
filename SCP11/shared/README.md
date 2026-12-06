@@ -40,8 +40,8 @@ Automation references:
     card (the `SCAN` / `INFO` command output, harmonised across all
     four SCP11 shells)
 - shared profile lifecycle helpers
-  - `profile_actions.run_enable_profile` — auto-disable the active
-    profile (with PPR1 guard) before enabling the target
+  - `profile_actions.run_enable_profile` — enable the target with one
+    atomic EnableProfile command, with the PPR1 guard
   - `profile_actions.run_disable_profile` — short-circuit when the
     target is already disabled
   - `profile_actions.run_delete_profile` — auto-disable an enabled

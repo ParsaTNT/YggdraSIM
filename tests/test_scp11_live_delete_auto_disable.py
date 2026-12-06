@@ -62,6 +62,27 @@ def _make_profile_view(state: str = "ENABLED") -> ProfileMetadataView:
     )
 
 
+def test_enable_profile_uses_one_atomic_enable_command() -> None:
+    console = _make_console_stub()
+    active = _make_profile_view(state="ENABLED")
+    target = ProfileMetadataView(
+        iccid="89012345678901234512",
+        aid="A0000000871003",
+        state="DISABLED",
+        profile_class="OPER",
+        nickname="Travel",
+        service_provider="ACME",
+        profile_name="Travel",
+        profile_policy_rules_hex="",
+    )
+    console._collect_profile_metadata = lambda: [active, target]  # type: ignore[attr-defined]
+
+    SCP11Console._run_enable_profile_state_command(console, (0x4F, target.aid), target)
+
+    assert console._executed == [((0x4F, target.aid), SCP11Console.TAG_ENABLE_PROFILE, "EnableProfile")]
+    assert console._allow_auto_disable_calls == [(active, target)]
+
+
 class TestDeleteProfileAutoDisable:
     def test_disabled_target_deleted_directly(self) -> None:
         console = _make_console_stub()

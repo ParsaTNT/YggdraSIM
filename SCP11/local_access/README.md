@@ -188,8 +188,8 @@ Accepted identifiers:
 
 Current behavior:
 
-- `ENABLE-PROFILE` auto-disables the currently enabled profile before enabling
-  the target
+- `ENABLE-PROFILE` sends one atomic ES10c.EnableProfile command; the eUICC
+  implicitly disables the prior profile when the target is enabled
 - `DISABLE-PROFILE` no-ops cleanly when the target is already disabled
 - `DELETE-PROFILE` is allowed directly even when the target is currently
   enabled
