@@ -2230,6 +2230,12 @@ def _apply_explicit_file_links_from_profile(
         # for the slot if needed.
         if target.node_id == node.node_id:
             continue
+        # A target that has no issuer data may acquire its template default
+        # later in the rebuild. Materialize that target before copying it.
+        if not target.data and not target.records and not target.link_path:
+            _apply_saip_template_defaults_to_runtime(
+                nodes, path_index, node_ids={target.node_id}
+            )
         node.data = bytes(target.data or b"")
         node.records = [bytes(record or b"") for record in target.records]
         target_structure = str(target.structure or "").strip()
@@ -2337,6 +2343,8 @@ def _expand_template_default(file_template: object, length: int) -> bytes:
 def _apply_saip_template_defaults_to_runtime(
     nodes: dict[str, SimFileNode],
     path_index: dict[tuple[str, ...], str],
+    *,
+    node_ids: set[str] | None = None,
 ) -> None:
     """Fill SAIP template default values, SFIs and structures into
     every EF that came out of the BPP layering / Annex H mirror with
@@ -2370,7 +2378,9 @@ def _apply_saip_template_defaults_to_runtime(
     if len(registry) == 0:
         return
 
-    for node in nodes.values():
+    for node_id, node in nodes.items():
+        if node_ids is not None and node_id not in node_ids:
+            continue
         if node.kind != "ef":
             continue
         parent = nodes.get(node.parent_id)

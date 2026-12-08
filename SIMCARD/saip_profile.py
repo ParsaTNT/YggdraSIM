@@ -1229,13 +1229,52 @@ def _consume_profile_element(image: SimProfileImage, pe_type: str, decoded: dict
         )
 
     base_path = tuple(spec.get("base_path", ("MF",)))
+    template_id = decoded.get("templateID")
+    profile_template = None
+    if template_id:
+        from pySim.esim.saip.templates import ProfileTemplateRegistry
+
+        profile_template = ProfileTemplateRegistry.get_by_oid(template_id)
     for key, value in decoded.items():
         if key.endswith("-header") or key == "templateID":
             continue
         if str(key) == descriptor_key:
             continue
+        template_file = (
+            profile_template.files_by_pename.get(str(key))
+            if profile_template is not None
+            else None
+        )
+        parent_path = base_path
+        if template_file is not None:
+            for parent_fid in template_file.ppath:
+                parent_template = next(
+                    (
+                        item for item in profile_template.files
+                        if item.fid == parent_fid and item.file_type in ("DF", "ADF")
+                    ),
+                    None,
+                )
+                if parent_template is None:
+                    raise ValueError(f"Unknown template parent FID {parent_fid:04X}.")
+                parent_path += (str(parent_template.name),)
         file_spec = _FILE_SPECS.get(str(key))
         if file_spec is None:
+            if template_file is not None and template_file.file_type in ("DF", "ADF"):
+                if isinstance(value, list) and any(
+                    isinstance(item, tuple) and item[0] == "doNotCreate" for item in value
+                ):
+                    continue
+                attrs = decode_fcp_attributes(_extract_file_descriptor_dict(value))
+                image.nodes.append(
+                    SimProfileFsNode(
+                        path=parent_path + (str(template_file.name),),
+                        name=str(template_file.name),
+                        kind="adf" if template_file.file_type == "ADF" else "df",
+                        fid=attrs.fid_hex or f"{template_file.fid:04X}",
+                        lifecycle_state=int(attrs.lcsi) if attrs.lcsi is not None else 0x05,
+                    )
+                )
             continue
         materialised = _materialize_ef_value(value)
         if materialised is None:
@@ -1247,9 +1286,49 @@ def _consume_profile_element(image: SimProfileImage, pe_type: str, decoded: dict
         # ARR / fillPattern stay aligned with TS 102 222 + SAIP §5.1.
         attrs = decode_fcp_attributes(ef_descriptor)
         record_length = attrs.record_length
+        template_known = not template_id or template_file is not None
+        if attrs.fill_pattern is not None and isinstance(value, list):
+            # pySim already applies explicit TS 102 222 fill/repeat patterns
+            # before the profile's updates, including record-wise expansion.
+            from pySim.esim.saip import File
+
+            profile_file = File(str(key), template=template_file)
+            profile_file.from_fileDescriptor(ef_descriptor)
+            if attrs.nb_rec is not None:
+                profile_file.nb_rec = attrs.nb_rec
+            if profile_file.file_type in ("LF", "CY"):
+                size_known = bool(profile_file.rec_len and profile_file.nb_rec)
+            else:
+                size_known = bool(profile_file.file_size)
+            if size_known:
+                payload = profile_file.file_content_from_tuples(value) or b""
+        elif structure in ("linear-fixed", "cyclic") and record_length > 0:
+            file_size = attrs.transparent_size
+            if file_size > 0 and file_size % record_length == 0 and template_known:
+                # Apply the PE's own template record by record before its
+                # explicit byte updates. If no default is specified, the
+                # existing materializer's erased-byte baseline applies.
+                default = (
+                    template_file.expand_default_value_pattern(record_length)
+                    if template_file is not None
+                    else None
+                )
+                record = (default or b"").ljust(record_length, b"\xFF")[:record_length]
+                initial = record * (file_size // record_length)
+                payload, _ = _materialize_ef_value(value, initial=initial)
         ef_size = attrs.transparent_size if structure == "transparent" else 0
         if ef_size > 0 and len(payload) < ef_size:
             payload = payload + b"\xFF" * (ef_size - len(payload))
+        # _materialize_ef_value uses erased bytes for unwritten offsets. Keep
+        # bytes in a partial final record instead of dropping the whole record.
+        if (
+            structure in ("linear-fixed", "cyclic")
+            and record_length > 0
+            and payload
+            and attrs.fill_pattern is None
+            and len(payload) % record_length
+        ):
+            payload += b"\xFF" * (record_length - len(payload) % record_length)
         records: list[bytes] = []
         data = b""
         if structure in ("linear-fixed", "cyclic"):
@@ -1275,10 +1354,10 @@ def _consume_profile_element(image: SimProfileImage, pe_type: str, decoded: dict
         # pySim's authoritative TCA Profile-Interoperability §9 maps.
         image.nodes.append(
             SimProfileFsNode(
-                path=base_path + (str(file_spec["name"]),),
+                path=parent_path + (str(file_spec["name"]),),
                 name=str(file_spec["name"]),
                 kind="ef",
-                fid=str(file_spec.get("fid", "") or ""),
+                fid=attrs.fid_hex or str(file_spec.get("fid", "") or ""),
                 structure=structure,
                 data=data,
                 records=records,
@@ -1992,7 +2071,7 @@ def _materialize_gfm_via_pysim(
     the GFM stream are added to ``fid_to_path`` on the fly so any
     downstream EFs anchored under them resolve correctly.
     """
-    fid_to_path = _build_fid_to_path_map(image)
+    fid_to_path = _build_gfm_path_index(image)
     for entry in entries:
         parent_fids = entry.path_fids[:-1] if len(entry.path_fids) > 1 else (0x3F00,)
         df_anchor = _resolve_df_anchor_from_fids(parent_fids, fid_to_path)
@@ -2002,11 +2081,6 @@ def _materialize_gfm_via_pysim(
             df_label = _resolve_df_label_for_fid(fid_hex, aid_hex)
             if fid_hex == "3F00":
                 new_path: tuple[str, ...] = ("MF",)
-            elif fid_hex.startswith("7F"):
-                new_path = ("MF", df_label)
-            elif fid_hex.startswith("5F"):
-                anchor = df_anchor if len(df_anchor) >= 2 else ("MF",)
-                new_path = anchor + (df_label,)
             else:
                 new_path = df_anchor + (df_label,)
             kind = "adf" if len(aid_hex) > 0 or entry.file_type == "ADF" else "df"
@@ -2021,7 +2095,7 @@ def _materialize_gfm_via_pysim(
                     lifecycle_state=int(entry.lcsi) if entry.lcsi is not None else 0x05,
                 )
             )
-            fid_to_path[fid_hex] = new_path
+            fid_to_path[entry.path_fids] = new_path
             continue
         structure = _PYSIM_GFM_FILE_TYPE_TO_STRUCTURE.get(entry.file_type, "transparent")
         ef_name = _resolve_ef_label(fid_hex)
@@ -2070,12 +2144,12 @@ def _materialize_gfm_via_pysim(
             link_path=entry.link_path,
         )
         image.nodes.append(node)
-        fid_to_path[fid_hex] = ef_path
+        fid_to_path[entry.path_fids] = ef_path
 
 
 def _resolve_df_anchor_from_fids(
     parent_fids: tuple[int, ...],
-    fid_to_path: dict[str, tuple[str, ...]],
+    fid_to_path: dict[tuple[int, ...], tuple[str, ...]],
 ) -> tuple[str, ...]:
     """Resolve a chain of FIDs into a tuple of canonical path labels.
 
@@ -2088,17 +2162,37 @@ def _resolve_df_anchor_from_fids(
     if not parent_fids:
         return ("MF",)
     path: tuple[str, ...] = ("MF",)
+    chain: tuple[int, ...] = ()
     for fid in parent_fids:
         fid_hex = "%04X" % int(fid)
         if fid_hex == "3F00":
             path = ("MF",)
+            chain = (0x3F00,)
             continue
-        existing = fid_to_path.get(fid_hex)
+        chain += (int(fid),)
+        existing = fid_to_path.get(chain)
         if existing is not None:
             path = existing
             continue
         path = path + (_resolve_df_label_for_fid(fid_hex, ""),)
     return path
+
+
+def _build_gfm_path_index(image: SimProfileImage) -> dict[tuple[int, ...], tuple[str, ...]]:
+    """Index fully qualified FID chains so identical FIDs remain distinct."""
+    index = {(0x3F00,): ("MF",)}
+    parent_chains = {("MF",): (0x3F00,)}
+    for node in sorted(image.nodes, key=lambda item: len(item.path)):
+        if len(node.path) <= 1:
+            continue
+        parent = parent_chains.get(node.path[:-1])
+        fid = str(node.fid or "").strip()
+        if parent is None or not fid:
+            continue
+        chain = parent + (int(fid, 16),)
+        index[chain] = node.path
+        parent_chains[node.path] = chain
+    return index
 
 
 def _consume_generic_file_management_local(
@@ -2627,7 +2721,9 @@ def _materialize_file_payload(value: Any) -> bytes | None:
     return payload
 
 
-def _materialize_ef_value(value: Any) -> tuple[bytes, dict[str, Any]] | None:
+def _materialize_ef_value(
+    value: Any, *, initial: bytes = b""
+) -> tuple[bytes, dict[str, Any]] | None:
     """Extract the EF payload and its associated ``fileDescriptor`` dict.
 
     SAIP §5.1 stores EF contents as a ``CHOICE`` SEQUENCE that interleaves
@@ -2668,10 +2764,11 @@ def _materialize_ef_value(value: Any) -> tuple[bytes, dict[str, Any]] | None:
                     chunks.append((cursor, data))
                     cursor += len(data)
 
-    total_length = max((offset + len(blob) for offset, blob in chunks), default=0)
+    total_length = max(len(initial), max((offset + len(blob) for offset, blob in chunks), default=0))
     if total_length == 0:
         return b"", descriptor
-    buffer = bytearray(b"\xFF" * total_length)
+    buffer = bytearray(initial)
+    buffer.extend(b"\xFF" * (total_length - len(buffer)))
     for offset, blob in chunks:
         buffer[offset : offset + len(blob)] = blob
     return bytes(buffer), descriptor
