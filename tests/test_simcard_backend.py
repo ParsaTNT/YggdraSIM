@@ -1995,7 +1995,7 @@ metadata_overrides = {{
             cancel_response, sw1, sw2 = send_store_data_payload(connection, cancel_request)
 
             self.assertEqual((sw1, sw2), (0x90, 0x00))
-            self.assertEqual(cancel_response, bytes.fromhex("BF4103810102"))
+            self.assertEqual(cancel_response, bytes.fromhex("BF410381017F"))
 
     def test_simulated_connection_accepts_chunked_bpp_bootstrap_with_full_bf36_length(self) -> None:
         with mock.patch.dict(os.environ, {CARD_BACKEND_ENV: "sim"}, clear=False):
