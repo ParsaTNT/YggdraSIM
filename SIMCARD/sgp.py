@@ -17,6 +17,7 @@ from cryptography import x509 as crypto_x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, utils as asym_utils
 from cryptography.x509.oid import ExtensionOID, NameOID
+from pySim.esim import rsp
 
 from SIMCARD.bsp import BspCryptoError, BspInstance
 from SIMCARD.euicc_store import sync_euicc_store
@@ -234,17 +235,7 @@ class SgpLogic:
         if normalized.startswith(bytes.fromhex("BF51")):
             return self._handle_load_euicc_package(normalized)
         if normalized.startswith(bytes.fromhex("BF41")):
-            reason_code = 0
-            reason_raw = find_first_tlv(normalized, "81")
-            if len(reason_raw) > 0:
-                try:
-                    _, reason_value, _, _ = read_tlv(reason_raw, 0)
-                except Exception:
-                    reason_value = b""
-                if len(reason_value) > 0:
-                    reason_code = int.from_bytes(reason_value, "big", signed=False)
-            self.reset()
-            return self._cancel_session_response_error(reason_code), 0x90, 0x00
+            return self._handle_cancel_session(normalized)
         if normalized.startswith(bytes.fromhex("BF2B")):
             return self._build_notification_retrieve_response(normalized), 0x90, 0x00
         if normalized.startswith(bytes.fromhex("BF38")):
@@ -3478,6 +3469,53 @@ class SgpLogic:
     @staticmethod
     def _cancel_session_response_error(reason_code: int) -> bytes:
         return tlv("BF41", tlv("81", bytes([reason_code & 0xFF])))
+
+    def _handle_cancel_session(self, payload: bytes) -> tuple[bytes, int, int]:
+        """Cancel only the authenticated transaction and sign its outcome."""
+        try:
+            outer_tag, body, _, end = read_tlv(payload, 0)
+            transaction_tag, transaction, _, offset = read_tlv(body, 0)
+            reason_tag, reason_bytes, _, offset = read_tlv(body, offset)
+            if (
+                outer_tag != bytes.fromhex("BF41") or end != len(payload)
+                or transaction_tag != b"\x80" or len(transaction) != 16
+                or reason_tag != b"\x81" or len(reason_bytes) != 1
+                or reason_bytes[0] not in range(4) or offset != len(body)
+            ):
+                return self._cancel_session_response_error(127), 0x90, 0x00
+        except (ValueError, IndexError):
+            return self._cancel_session_response_error(127), 0x90, 0x00
+
+        session = self.state.sgp_session
+        if not session.session_open or transaction != session.transaction_id:
+            return self._cancel_session_response_error(5), 0x90, 0x00
+        try:
+            certificate = crypto_x509.load_der_x509_certificate(session.smdp_certificate)
+            names = certificate.extensions.get_extension_for_oid(
+                ExtensionOID.SUBJECT_ALTERNATIVE_NAME
+            ).value
+            oids = names.get_values_for_type(crypto_x509.RegisteredID)
+            if len(oids) != 1:
+                return self._cancel_session_response_error(127), 0x90, 0x00
+            signed = {
+                "transactionId": transaction,
+                "smdpOid": oids[0].dotted_string,
+                "reason": reason_bytes[0],
+            }
+            signature = self._raw_ecdsa_signature(
+                self._euicc_private_key, rsp.asn1.encode("EuiccCancelSessionSigned", signed)
+            )
+            response = rsp.asn1.encode(
+                "CancelSessionResponse",
+                (
+                    "cancelSessionResponseOk",
+                    {"euiccCancelSessionSigned": signed, "euiccCancelSessionSignature": signature},
+                ),
+            )
+        except (ValueError, crypto_x509.ExtensionNotFound):
+            return self._cancel_session_response_error(127), 0x90, 0x00
+        self.state.sgp_session = SimSgpSession()
+        return response, 0x90, 0x00
 
     def _parse_authenticate_server_request(self, payload: bytes) -> dict[str, bytes | str] | None:
         try:
