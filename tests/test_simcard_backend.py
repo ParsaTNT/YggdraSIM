@@ -666,6 +666,20 @@ class SimulatedConnectionTests(unittest.TestCase):
             return
         self.assertEqual(fields.get("command_type"), REFRESH_COMMAND)
 
+    def _complete_queued_refresh(self, connection) -> None:
+        proactive_command, sw1, sw2 = connection.transmit(list(bytes.fromhex("80120000")))
+        self.assertEqual((sw1, sw2), (0x90, 0x00))
+        _, proactive_body, _, _ = read_tlv(bytes(proactive_command), 0)
+        command_tag, _, command_details, _ = read_tlv(proactive_body, 0)
+        self.assertIn(command_tag, (b"\x01", b"\x81"))
+        _, command_details_value, _, _ = read_tlv(command_details, 0)
+        self.assertEqual(command_details_value[1], REFRESH_COMMAND)
+        terminal_response = command_details + bytes.fromhex("82028281830100")
+        _, sw1, sw2 = connection.transmit(
+            list(bytes((0x80, 0x14, 0x00, 0x00, len(terminal_response))) + terminal_response)
+        )
+        self.assertEqual((sw1, sw2), (0x90, 0x00))
+
     def test_sgp_replace_session_keys_parser_accepts_context_specific_fields(self) -> None:
         engine = SimulatedSimCardEngine()
         initial_mcv = bytes.fromhex("000102030405060708090A0B0C0D0E0F")
@@ -1820,10 +1834,12 @@ metadata_overrides = {{
             self.assertGreater(installed_apps_after, installed_apps_before)
             self.assertLess(free_nvm_after, free_nvm_before)
 
+            self._complete_queued_refresh(connection)
+
             enable_request = wrap_tlv("BF31", wrap_tlv("4F", installed_aid))
             enable_response, sw1, sw2 = send_store_data_payload(connection, enable_request)
             self.assertEqual((sw1, sw2), (0x90, 0x00))
-            self.assertTrue(enable_response.startswith(bytes.fromhex("BF31")))
+            self.assertEqual(enable_response, bytes.fromhex("BF3103800100"))
 
             data, sw1, sw2 = connection.transmit(list(bytes.fromhex("00A40004022FE2")))
             self.assertEqual((sw1, sw2), (0x90, 0x00))
@@ -2229,10 +2245,11 @@ metadata_overrides = {{
                 installed_aid_hex = installed_aid.hex().upper()
                 self.assertEqual(installed_aid_hex, "A0000005591010FFFFFFFF8900001300")
 
+                self._complete_queued_refresh(connection)
                 enable_request = wrap_tlv("BF31", wrap_tlv("4F", installed_aid))
                 enable_response, sw1, sw2 = send_store_data_payload(connection, enable_request)
                 self.assertEqual((sw1, sw2), (0x90, 0x00))
-                self.assertTrue(enable_response.startswith(bytes.fromhex("BF31")))
+                self.assertEqual(enable_response, bytes.fromhex("BF3103800100"))
 
             persisted_profile_dir = Path(temp_dir) / f"AID_{installed_aid_hex}"
             self.assertTrue((persisted_profile_dir / "manifest.json").is_file())
