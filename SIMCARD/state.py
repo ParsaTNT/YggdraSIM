@@ -9,7 +9,6 @@ import os
 from dataclasses import dataclass, field
 from typing import Any, TypeVar
 
-
 DEFAULT_SIM_ATR = bytes.fromhex("3B9F96801FC78031A073BE21136743200718000001A5")
 
 _DEFAULT_HISTORY_ENTRIES = 256
@@ -498,6 +497,20 @@ class SimIotSpecificInfo:
 
 
 @dataclass
+class SimProfilePolicyOperator:
+    mcc_mnc: bytes
+    gid1: bytes | None = None
+    gid2: bytes | None = None
+
+
+@dataclass
+class SimProfilePolicyAuthorizationRule:
+    ppr_ids: list[int] = field(default_factory=list)
+    allowed_operators: list[SimProfilePolicyOperator] = field(default_factory=list)
+    consent_required: bool = False
+
+
+@dataclass
 class SimEuiccInfoConfig:
     info1_svn: bytes = bytes.fromhex("020600")
     profile_version: bytes = bytes.fromhex("020301")
@@ -509,6 +522,7 @@ class SimEuiccInfoConfig:
     rsp_capability_bits: list[int] = field(default_factory=lambda: [0, 2, 3])
     euicc_category: int = 2
     forbidden_profile_policy_bits: list[int] = field(default_factory=lambda: [1, 2])
+    rules_authorisation_table: list[SimProfilePolicyAuthorizationRule] = field(default_factory=list)
     pp_version: bytes = bytes.fromhex("030000")
     sas_accreditation_number: str = "KN-DN-UP-0327"
     ipa_mode: int = 1

@@ -15,13 +15,17 @@ from urllib.parse import urlparse
 
 from cryptography import x509 as crypto_x509
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec, utils as asym_utils
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric import utils as asym_utils
 from cryptography.x509.oid import ExtensionOID, NameOID
 from pySim.esim import rsp
+from yggdrasim_common.card_backend import get_sim_eim_identity_path
+from yggdrasim_common.inventory_crypto import read_secret_file_bytes
+from yggdrasim_common.runtime_paths import ensure_seeded_workspace_file, runtime_root
 
 from SIMCARD.bsp import BspCryptoError, BspInstance
-from SIMCARD.euicc_store import sync_euicc_store
 from SIMCARD.etsi_fs import next_generated_profile_aid, rebuild_runtime_filesystem
+from SIMCARD.euicc_store import sync_euicc_store
 from SIMCARD.profile_store import ensure_profile_state_snapshot, sync_profiles_to_store
 from SIMCARD.saip_profile import decode_profile_image
 from SIMCARD.sgp32_packages import (
@@ -50,10 +54,6 @@ from SIMCARD.utils import (
     read_tlv_header,
     tlv,
 )
-from yggdrasim_common.card_backend import get_sim_eim_identity_path
-from yggdrasim_common.inventory_crypto import read_secret_file_bytes
-from yggdrasim_common.runtime_paths import ensure_seeded_workspace_file, runtime_root
-
 
 DEFAULT_SIM_EIM_IDENTITY: dict[str, str] = {
     "eim_id": "2.25.311782205282738360923618091971140414400",
@@ -91,6 +91,7 @@ class SgpLogic:
         "a2": 4,
         "a3": 5,
     }
+    CANCEL_SESSION_REASON_CODES = frozenset({0, 1, 2, 3, 4, 5, 127})
 
     def __init__(self, state: SimCardState, sim_eim_identity_path: str = "") -> None:
         self.state = state
@@ -160,8 +161,8 @@ class SgpLogic:
             return self._build_euicc_info1_response(), 0x90, 0x00
         if normalized == bytes.fromhex("BF2200"):
             return self._build_euicc_info2_response(), 0x90, 0x00
-        if normalized == bytes.fromhex("BF2D00"):
-            return self._build_profiles_info_response(), 0x90, 0x00
+        if normalized.startswith(bytes.fromhex("BF2D")):
+            return self._handle_get_profiles_info(normalized)
         if normalized == bytes.fromhex("BF2E00"):
             challenge = self._issue_card_challenge()
             return tlv("BF2E", tlv("80", challenge)), 0x90, 0x00
@@ -1665,11 +1666,114 @@ class SgpLogic:
                     return profile
         return None
 
+    def _handle_get_profiles_info(self, payload: bytes) -> tuple[bytes, int, int]:
+        try:
+            request_tag, body, _raw, request_end = read_tlv(payload, 0)
+            if request_tag != bytes.fromhex("BF2D") or request_end != len(payload):
+                raise ValueError("Invalid GetProfilesInfo request")
+            selector: tuple[bytes, bytes] | None = None
+            requested_tags: tuple[bytes, ...] | None = None
+            offset = 0
+            while offset < len(body):
+                field_tag, field_value, _encoded, next_offset = read_tlv(body, offset)
+                if field_tag == bytes.fromhex("A0"):
+                    if selector is not None:
+                        raise ValueError("Duplicate GetProfilesInfo selector")
+                    selector_tag, selector_value, _selector_raw, selector_end = read_tlv(
+                        field_value, 0
+                    )
+                    if selector_end != len(field_value) or selector_tag not in {
+                        bytes.fromhex("4F"),
+                        bytes.fromhex("5A"),
+                        bytes.fromhex("95"),
+                    }:
+                        raise ValueError("Invalid GetProfilesInfo selector")
+                    selector = (selector_tag, selector_value)
+                elif field_tag == bytes.fromhex("5C"):
+                    if requested_tags is not None:
+                        raise ValueError("Duplicate GetProfilesInfo tag list")
+                    requested_tags = self._decode_profile_info_tag_list(field_value)
+                elif field_tag == bytes.fromhex("5D"):
+                    raise ValueError("IoT-specific ProfileInfo tags are unsupported")
+                else:
+                    raise ValueError("Unsupported GetProfilesInfo request field")
+                offset = next_offset
+        except (ValueError, IndexError):
+            return b"", 0x6A, 0x80
+
+        if requested_tags is None:
+            requested_tags = (
+                bytes.fromhex("5A"),
+                bytes.fromhex("4F"),
+                bytes.fromhex("9F70"),
+                bytes.fromhex("90"),
+                bytes.fromhex("91"),
+                bytes.fromhex("92"),
+                bytes.fromhex("93"),
+                bytes.fromhex("94"),
+                bytes.fromhex("95"),
+            )
+
+        if (
+            self._pending_profile_state_change is not None
+            and bytes.fromhex("9F70") in requested_tags
+        ):
+            return b"", 0x69, 0x85
+
+        profiles = self.state.profiles
+        if selector is not None:
+            selector_tag, selector_value = selector
+            profiles = [
+                profile
+                for profile in profiles
+                if self._profile_info_matches(profile, selector_tag, selector_value)
+            ]
+        entries = b"".join(
+            self._encode_profile_entry(profile, requested_tags) for profile in profiles
+        )
+        return tlv("BF2D", tlv("A0", entries)), 0x90, 0x00
+
+    @staticmethod
+    def _decode_profile_info_tag_list(data: bytes) -> tuple[bytes, ...]:
+        tags: list[bytes] = []
+        offset = 0
+        while offset < len(data):
+            start = offset
+            first = data[offset]
+            offset += 1
+            if first & 0x1F == 0x1F:
+                while True:
+                    if offset >= len(data):
+                        raise ValueError("Truncated ProfileInfo tag list")
+                    continuation = data[offset]
+                    offset += 1
+                    if continuation & 0x80 == 0:
+                        break
+            tags.append(data[start:offset])
+        if not tags:
+            raise ValueError("The ProfileInfo tag list is empty")
+        return tuple(tags)
+
+    @staticmethod
+    def _profile_info_matches(
+        profile: SimProfileEntry, selector_tag: bytes, selector_value: bytes
+    ) -> bool:
+        if selector_tag == bytes.fromhex("4F"):
+            return profile.aid.upper() == selector_value.hex().upper()
+        if selector_tag == bytes.fromhex("5A"):
+            return profile.iccid == decode_bcd_digits(selector_value)
+        class_values = {"test": 0, "provisioning": 1, "prov": 1, "operational": 2}
+        return class_values.get(str(profile.profile_class).strip().lower()) == int.from_bytes(
+            selector_value, "big", signed=False
+        )
+
     def _build_profiles_info_response(self) -> bytes:
         entries = b"".join(self._encode_profile_entry(profile) for profile in self.state.profiles)
         return tlv("BF2D", tlv("A0", entries))
 
-    def _encode_profile_entry(self, profile: SimProfileEntry) -> bytes:
+    def _encode_profile_entry(
+        self, profile: SimProfileEntry, requested_tags: tuple[bytes, ...] | None = None
+    ) -> bytes:
         state_byte = b"\x01" if str(profile.state).strip().lower() == "enabled" else b"\x00"
         profile_class = str(profile.profile_class).strip().lower()
         class_byte = b"\x02"
@@ -1677,19 +1781,24 @@ class SgpLogic:
             class_byte = b"\x01"
         elif profile_class == "test":
             class_byte = b"\x00"
-        nickname = str(profile.nickname or "").strip() or f"ICCID-{profile.iccid[-4:]}"
-        provider = str(profile.service_provider or "").strip() or "YggdraSIM"
-        profile_name = str(profile.profile_name or "").strip() or nickname
+        fields = (
+            (bytes.fromhex("5A"), encode_iccid_ef(profile.iccid)),
+            (bytes.fromhex("4F"), bytes.fromhex(profile.aid)),
+            (bytes.fromhex("9F70"), state_byte),
+            (bytes.fromhex("90"), str(profile.nickname or "").strip().encode("utf-8")),
+            (
+                bytes.fromhex("91"),
+                str(profile.service_provider or "").strip().encode("utf-8"),
+            ),
+            (bytes.fromhex("92"), str(profile.profile_name or "").strip().encode("utf-8")),
+            (bytes.fromhex("95"), class_byte),
+        )
+        requested = set(requested_tags) if requested_tags is not None else None
         body = b"".join(
-            [
-                tlv("5A", encode_iccid_ef(profile.iccid)),
-                tlv("4F", bytes.fromhex(profile.aid)),
-                tlv("9F70", state_byte),
-                tlv("90", nickname.encode("utf-8")),
-                tlv("91", provider.encode("utf-8")),
-                tlv("92", profile_name.encode("utf-8")),
-                tlv("95", class_byte),
-            ]
+            tlv(tag, value)
+            for tag, value in fields
+            if (requested is None or tag in requested)
+            and (tag in {bytes.fromhex("5A"), bytes.fromhex("4F"), bytes.fromhex("9F70"), bytes.fromhex("95")} or value)
         )
         return tlv("E3", body)
 
@@ -1774,12 +1883,35 @@ class SgpLogic:
         return tlv("BF3C", b"".join(body))
 
     def _build_rat_response(self) -> bytes:
-        # SGP.22 §5.7.16 ES10c.GetRAT returns a RulesAuthorisationTable
-        # (SEQUENCE OF ProfilePolicyAuthorisationRule). An eUICC with no
-        # configured PPR rules MUST still emit a well-formed empty SEQUENCE.
-        # The simulated card currently ships with no PPRs, so the response
-        # is a BF43 container holding one empty SEQUENCE (30 00).
-        return tlv("BF43", bytes.fromhex("3000"))
+        # SGP.22 v2.7 §§2.9.2.1 and 5.7.22: preserve configured PPAR order
+        # and encode the RAT as the automatically tagged `rat` field.
+        rules = self.state.euicc_info.rules_authorisation_table
+        encoded_rules = b"".join(self._encode_profile_policy_rule(rule) for rule in rules)
+        return tlv("BF43", tlv("A0", encoded_rules))
+
+    @classmethod
+    def _encode_profile_policy_rule(cls, rule: Any) -> bytes:
+        ppr_ids = sorted({int(ppr_id) for ppr_id in rule.ppr_ids})
+        if not ppr_ids or any(ppr_id not in {0, 1, 2} for ppr_id in ppr_ids):
+            raise ValueError("The configured profile policy rule has invalid PPR identifiers")
+        operators = []
+        for operator in rule.allowed_operators:
+            mcc_mnc = bytes(operator.mcc_mnc)
+            if len(mcc_mnc) != 3:
+                raise ValueError("The configured profile owner MCC/MNC must contain three bytes")
+            encoded_operator = tlv("80", mcc_mnc)
+            for tag, field_name in (("81", "gid1"), ("82", "gid2")):
+                value = getattr(operator, field_name)
+                if value is not None:
+                    encoded_operator += tlv(tag, bytes(value))
+            operators.append(tlv("30", encoded_operator))
+        consent_bits = [0] if rule.consent_required is True else []
+        rule_value = (
+            tlv("80", cls._encode_named_bit_string(ppr_ids))
+            + tlv("A1", b"".join(operators))
+            + tlv("82", cls._encode_named_bit_string(consent_bits))
+        )
+        return tlv("30", rule_value)
 
     def _build_certs_response(self) -> bytes:
         self._ensure_metadata_defaults()
@@ -3480,7 +3612,8 @@ class SgpLogic:
                 outer_tag != bytes.fromhex("BF41") or end != len(payload)
                 or transaction_tag != b"\x80" or len(transaction) != 16
                 or reason_tag != b"\x81" or len(reason_bytes) != 1
-                or reason_bytes[0] not in range(4) or offset != len(body)
+                or reason_bytes[0] not in self.CANCEL_SESSION_REASON_CODES
+                or offset != len(body)
             ):
                 return self._cancel_session_response_error(127), 0x90, 0x00
         except (ValueError, IndexError):

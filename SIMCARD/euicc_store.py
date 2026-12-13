@@ -8,9 +8,16 @@ from __future__ import annotations
 import os
 from typing import Any
 
-from SIMCARD.etsi_fs import apply_security_domain_config
-from SIMCARD.state import SimCardState, SimEimEntry, SimEuiccPackageResultEntry
 from yggdrasim_common.inventory_crypto import read_secret_json_file, write_secret_json_file
+
+from SIMCARD.etsi_fs import apply_security_domain_config
+from SIMCARD.state import (
+    SimCardState,
+    SimEimEntry,
+    SimEuiccPackageResultEntry,
+    SimProfilePolicyAuthorizationRule,
+    SimProfilePolicyOperator,
+)
 
 STORE_VERSION = 1
 EUICC_MANIFEST_FILENAME = "euicc.json"
@@ -146,6 +153,29 @@ def _serialize_state(state: SimCardState) -> dict[str, Any]:
             "rsp_capability_bits": list(state.euicc_info.rsp_capability_bits),
             "euicc_category": int(state.euicc_info.euicc_category),
             "forbidden_profile_policy_bits": list(state.euicc_info.forbidden_profile_policy_bits),
+            "rules_authorisation_table": [
+                {
+                    "ppr_ids": list(rule.ppr_ids),
+                    "allowed_operators": [
+                        {
+                            "mcc_mnc_hex": bytes(operator.mcc_mnc).hex().upper(),
+                            **(
+                                {"gid1_hex": bytes(operator.gid1).hex().upper()}
+                                if operator.gid1 is not None
+                                else {}
+                            ),
+                            **(
+                                {"gid2_hex": bytes(operator.gid2).hex().upper()}
+                                if operator.gid2 is not None
+                                else {}
+                            ),
+                        }
+                        for operator in rule.allowed_operators
+                    ],
+                    "consent_required": bool(rule.consent_required),
+                }
+                for rule in state.euicc_info.rules_authorisation_table
+            ],
             "pp_version_hex": bytes(state.euicc_info.pp_version).hex().upper(),
             "sas_accreditation_number": str(state.euicc_info.sas_accreditation_number),
             "ipa_mode": int(state.euicc_info.ipa_mode),
@@ -312,6 +342,10 @@ def apply_euicc_state_payload(
             state.euicc_info.forbidden_profile_policy_bits = [
                 int(item) for item in euicc_info.get("forbidden_profile_policy_bits", [])
             ]
+        if "rules_authorisation_table" in euicc_info:
+            state.euicc_info.rules_authorisation_table = _profile_policy_rules(
+                euicc_info["rules_authorisation_table"]
+            )
         if "sas_accreditation_number" in euicc_info:
             state.euicc_info.sas_accreditation_number = str(
                 euicc_info.get("sas_accreditation_number", state.euicc_info.sas_accreditation_number)
@@ -542,6 +576,55 @@ def apply_euicc_state_payload(
             )
 
     apply_security_domain_config(state)
+
+
+def _profile_policy_rules(value: Any) -> list[SimProfilePolicyAuthorizationRule]:
+    if not isinstance(value, list):
+        raise ValueError("The configured Rules Authorisation Table must be a list")
+    rules: list[SimProfilePolicyAuthorizationRule] = []
+    for raw_rule in value:
+        if not isinstance(raw_rule, dict):
+            raise ValueError("A configured profile policy rule must be an object")
+        raw_ppr_ids = raw_rule.get("ppr_ids")
+        raw_operators = raw_rule.get("allowed_operators")
+        consent_required = raw_rule.get("consent_required", False)
+        if (
+            not isinstance(raw_ppr_ids, list)
+            or any(not isinstance(item, int) or isinstance(item, bool) for item in raw_ppr_ids)
+            or not isinstance(raw_operators, list)
+            or not isinstance(consent_required, bool)
+        ):
+            raise ValueError("A configured profile policy rule has invalid fields")
+        operators: list[SimProfilePolicyOperator] = []
+        for raw_operator in raw_operators:
+            if not isinstance(raw_operator, dict):
+                raise ValueError("A configured profile owner must be an object")
+            mcc_mnc = _hex_bytes(raw_operator.get("mcc_mnc_hex"), fallback=b"")
+            if len(mcc_mnc) != 3:
+                raise ValueError("A configured profile owner MCC/MNC must contain three bytes")
+            gids: dict[str, bytes | None] = {}
+            for name in ("gid1", "gid2"):
+                field_name = f"{name}_hex"
+                gids[name] = (
+                    _hex_bytes(raw_operator[field_name], fallback=b"")
+                    if field_name in raw_operator
+                    else None
+                )
+            operators.append(
+                SimProfilePolicyOperator(
+                    mcc_mnc=mcc_mnc,
+                    gid1=gids["gid1"],
+                    gid2=gids["gid2"],
+                )
+            )
+        rules.append(
+            SimProfilePolicyAuthorizationRule(
+                ppr_ids=list(raw_ppr_ids),
+                allowed_operators=operators,
+                consent_required=consent_required,
+            )
+        )
+    return rules
 
 
 def _hex_bytes(value: Any, *, fallback: bytes) -> bytes:

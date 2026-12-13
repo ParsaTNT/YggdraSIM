@@ -9,14 +9,14 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID, ObjectIdentifier
 from pySim.esim import rsp
-
+from SIMCARD.state import SimSgpSession
 from tests.test_simcard_backend import (
     CARD_BACKEND_ENV,
+    ISDR_AID,
     SIM_EIM_IDENTITY_ENV,
     SIM_EUICC_STORE_ENV,
     SIM_ISDR_CONFIG_ENV,
     SIM_PROFILE_STORE_ENV,
-    ISDR_AID,
     build_authenticate_server_payload,
     create_card_connection,
     extract_euicc_challenge,
@@ -27,12 +27,12 @@ from tests.test_simcard_backend import (
 )
 
 
-@pytest.mark.parametrize("reason", [0, 1, 2, 3])
+@pytest.mark.parametrize("reason", [0, 1, 2, 3, 4, 5, 127, 6, 126, 128, 255])
 def test_authenticated_cancellation_is_signed_and_rejects_wrong_transaction(reason, tmp_path):
     key = ec.generate_private_key(ec.SECP256R1())
     oid = ObjectIdentifier("1.3.6.1.4.1.55555.1")
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Test DPauth")])
-    now = datetime.datetime.now(datetime.timezone.utc)
+    now = datetime.datetime.now(datetime.UTC)
     cert = (
         x509.CertificateBuilder()
         .subject_name(name)
@@ -80,15 +80,29 @@ def test_authenticated_cancellation_is_signed_and_rejects_wrong_transaction(reas
         _, _, cert_der, _ = read_tlv(body, offset)
         euicc_cert = x509.load_der_x509_certificate(cert_der)
 
-        def cancel(identifier):
-            request = wrap_tlv("BF41", wrap_tlv("80", identifier) + wrap_tlv("81", bytes([reason])))
+        def cancel(identifier, cancel_reason=reason):
+            request = wrap_tlv(
+                "BF41", wrap_tlv("80", identifier) + wrap_tlv("81", bytes([cancel_reason]))
+            )
             value, first, second = send_store_data_payload(card, request)
             assert (first, second) == (0x90, 0x00)
             return rsp.asn1.decode("CancelSessionResponse", value)
 
-        wrong = cancel(b"\xff" * 16)
-        assert wrong == ("cancelSessionResponseError", 5)
         result = cancel(transaction)
+        if reason not in {0, 1, 2, 3, 4, 5, 127}:
+            assert result == ("cancelSessionResponseError", 127)
+            assert cancel(b"\xff" * 16, 1) == ("cancelSessionResponseError", 5)
+            value, sw1, sw2 = send_store_data_payload(
+                card,
+                wrap_tlv("BF41", wrap_tlv("80", transaction) + wrap_tlv("81", b"\x01")),
+            )
+            assert (sw1, sw2) == (0x90, 0x00)
+            valid = rsp.asn1.decode("CancelSessionResponse", value)
+            assert valid[0] == "cancelSessionResponseOk"
+            assert valid[1]["euiccCancelSessionSigned"]["reason"] == 1
+            assert cancel(transaction, 1) == ("cancelSessionResponseError", 5)
+            return
+        assert cancel(b"\xff" * 16) == ("cancelSessionResponseError", 5)
         assert result[0] == "cancelSessionResponseOk"
         signed = result[1]["euiccCancelSessionSigned"]
         assert signed == {
@@ -98,4 +112,5 @@ def test_authenticated_cancellation_is_signed_and_rejects_wrong_transaction(reas
         }
         signed_der = rsp.asn1.encode("EuiccCancelSessionSigned", signed)
         verify_raw_ecdsa_signature(euicc_cert, signed_der, result[1]["euiccCancelSessionSignature"])
+        assert card._engine.state.sgp_session == SimSgpSession()
         assert cancel(transaction) == ("cancelSessionResponseError", 5)
