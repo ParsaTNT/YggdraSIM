@@ -72,6 +72,7 @@ try:
     from .pysim_support import (
         decode_certificate,
         decode_authenticate_server_response,
+        decode_rsp_type,
         decode_initialise_secure_channel_request as decode_initialise_secure_channel_request_pysim,
         decode_list_notification_response,
         decode_pending_notification,
@@ -109,6 +110,7 @@ except ImportError:
     from pysim_support import (
         decode_certificate,
         decode_authenticate_server_response,
+        decode_rsp_type,
         decode_initialise_secure_channel_request as decode_initialise_secure_channel_request_pysim,
         decode_list_notification_response,
         decode_pending_notification,
@@ -2789,6 +2791,21 @@ class SGP22Orchestrator:
                 raise RuntimeError("Provider initiateAuthentication response incomplete.")
             print("[*] Provider initiateAuthentication response incomplete, using local fallback.")
             return self._build_local_auth_seed(smdp_address=smdp_address)
+
+        try:
+            decoded_server_signed1 = decode_rsp_type("ServerSigned1", server_signed1_bytes)
+            signed_server_address = decoded_server_signed1["serverAddress"]
+            if hasattr(signed_server_address, "native"):
+                signed_server_address = signed_server_address.native
+        except (KeyError, TypeError, ValueError) as error:
+            raise ValueError("Provider initiateAuthentication serverSigned1 is invalid.") from error
+        if (
+            not isinstance(signed_server_address, str)
+            or signed_server_address.casefold() != smdp_address.casefold()
+        ):
+            raise ValueError(
+                "SM-DP+ server address in serverSigned1 does not match the requested address."
+            )
 
         self._validate_provider_server_certificate(server_certificate_bytes, ci_pk_id)
         self.state.provider_transaction_id = provider_transaction_id
