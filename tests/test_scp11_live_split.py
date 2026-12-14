@@ -643,6 +643,38 @@ class LogicalChannelSelectFailureApduChannel(LogicalChannelCaptureApduChannel):
 
 
 class LiveSplitTests(unittest.TestCase):
+    def test_select_isdr_parses_euicc_svn_from_fci(self) -> None:
+        aid = bytes.fromhex("A0000005591010FFFFFFFF8900000100")
+        response = wrap_tlv(
+            "6F",
+            wrap_tlv("84", aid) + wrap_tlv("E0", wrap_tlv("82", bytes.fromhex("020700"))),
+        )
+
+        class SelectResponseChannel:
+            def send(self, _apdu: bytes, _label: str) -> bytes:
+                return response
+
+        config = SimpleNamespace(AID_ISD_R=aid, ES10B_USE_LOGICAL_CHANNEL=False)
+        orchestrator = SGP22Orchestrator(config, SelectResponseChannel())
+
+        orchestrator._select_isd_r("INIT: SELECT ISD-R")
+
+        self.assertEqual(orchestrator.state.selected_isdr_svn, bytes.fromhex("020700"))
+
+    def test_get_euicc_info1_svn_must_match_select_fci(self) -> None:
+        aid = bytes.fromhex("A0000005591010FFFFFFFF8900000100")
+        config = SimpleNamespace(AID_ISD_R=aid, ES10B_USE_LOGICAL_CHANNEL=False)
+        orchestrator = SGP22Orchestrator(config, MinimalApduChannel(b"", b"", b""))
+        orchestrator.state.selected_isdr_svn = bytes.fromhex("020700")
+
+        orchestrator._validate_euicc_info1_svn(
+            wrap_tlv("BF20", wrap_tlv("82", bytes.fromhex("020700")))
+        )
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            orchestrator._validate_euicc_info1_svn(
+                wrap_tlv("BF20", wrap_tlv("82", bytes.fromhex("020600")))
+            )
+
     def test_live_config_paths_resolve_inside_live_tree(self):
         cfg = LiveConfig()
         self.assertIn(os.path.join("Workspace", "SCP11", "live"), cfg.CERT_PATH_AUTH)
@@ -894,10 +926,14 @@ class LiveSplitTests(unittest.TestCase):
 
         call_names = [name for name, _ in apdu_channel.send_calls]
         self.assertIn("INIT: TERMINAL CAPABILITY", call_names)
-        self.assertEqual(
-            apdu_channel.send_calls[0][1],
-            bytes.fromhex("80AA000005A903840101"),
+        self.assertLess(
+            call_names.index("INIT: SELECT ISD-R"),
+            call_names.index("INIT: TERMINAL CAPABILITY"),
         )
+        terminal_capability = next(
+            apdu for name, apdu in apdu_channel.send_calls if name == "INIT: TERMINAL CAPABILITY"
+        )
+        self.assertEqual(terminal_capability, bytes.fromhex("80AA000005A903840101"))
 
     def test_live_phase_connect_bootstraps_logical_channel_when_enabled(self):
         apdu_channel = LogicalChannelCaptureApduChannel()
@@ -917,7 +953,10 @@ class LiveSplitTests(unittest.TestCase):
         self.assertIn("INIT: TERMINAL CAPABILITY", all_names)
         self.assertIn("INIT: OPEN LOGICAL CHANNEL", all_names)
         self.assertIn("INIT: SELECT ISD-R CH1", all_names)
-        self.assertEqual(apdu_channel.send_calls[0][1], bytes.fromhex("80AA000005A903840101"))
+        terminal_capability = next(
+            apdu for name, apdu in apdu_channel.send_calls if name == "INIT: TERMINAL CAPABILITY"
+        )
+        self.assertEqual(terminal_capability, bytes.fromhex("81AA000005A903840101"))
         open_channel_call = next(call for call in apdu_channel.send_calls if call[0] == "INIT: OPEN LOGICAL CHANNEL")
         self.assertEqual(open_channel_call[1], bytes.fromhex("0070000000"))
         select_isd_r_ch1_call = next(call for call in apdu_channel.send_calls if call[0] == "INIT: SELECT ISD-R CH1")
@@ -925,6 +964,24 @@ class LiveSplitTests(unittest.TestCase):
         status_ch0_call = next(call for call in apdu_channel.send_calls if call[0] == "INIT: STATUS CH0")
         self.assertEqual(status_ch0_call[1], bytes.fromhex("80F2000C00"))
         self.assertNotIn("INIT: TERMINAL PROFILE CH1", all_names)
+
+    def test_live_phase_connect_selects_isdr_before_terminal_capability(self):
+        apdu_channel = LogicalChannelCaptureApduChannel()
+        orchestrator = SGP22Orchestrator(
+            cfg=SimpleNamespace(
+                AID_ISD_R=bytes.fromhex("A0000005591010FFFFFFFF8900000100"),
+                ES10B_USE_LOGICAL_CHANNEL=True,
+            ),
+            apdu_channel=apdu_channel,
+            profile_provider=None,
+        )
+
+        orchestrator._phase_connect()
+
+        call_names = [name for name, _ in apdu_channel.send_calls]
+        assert call_names.index("INIT: OPEN LOGICAL CHANNEL") < call_names.index(
+            "INIT: SELECT ISD-R CH1"
+        ) < call_names.index("INIT: TERMINAL CAPABILITY")
 
     def test_live_phase_connect_closes_open_channel_after_failed_bootstrap(self):
         apdu_channel = LogicalChannelSelectFailureApduChannel()

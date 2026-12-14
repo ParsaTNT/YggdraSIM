@@ -1290,6 +1290,35 @@ class SimulatedConnectionTests(unittest.TestCase):
         self.assertEqual((sw1, sw2), (0x90, 0x00))
         self.assertEqual(init_data[10], 0x31)
 
+    def test_isdr_select_fci_contains_sgp22_version_template(self) -> None:
+        config_path = Path(self._temp_dir.name) / "isdr-svn-config.json"
+        config_path.write_text(
+            json.dumps({"eid": "89044045930000000000001492294499"}),
+            encoding="utf-8",
+        )
+        engine = SimulatedSimCardEngine(
+            isdr_config_path=str(config_path),
+            euicc_store_root=str(Path(self._temp_dir.name) / "euicc-svn"),
+            profile_store_path=str(Path(self._temp_dir.name) / "profiles-svn"),
+        )
+        engine.state.euicc_info.info1_svn = bytes.fromhex("020700")
+
+        response, sw1, sw2 = engine.fs.select(bytes.fromhex(ISDR_AID))
+
+        self.assertEqual((sw1, sw2), (0x90, 0x00))
+        outer_tag, _outer_body, _, outer_end = read_tlv(response)
+        self.assertEqual(outer_tag, b"\x6F")
+        self.assertEqual(outer_end, len(response))
+        template = find_first_tlv(response, "E0")
+        self.assertEqual(extract_nested_tlv_value(response, "E0", "82"), bytes.fromhex("020700"))
+        _, template_body, _, _ = read_tlv(template)
+        template_tags = []
+        offset = 0
+        while offset < len(template_body):
+            tag, _, _, offset = read_tlv(template_body, offset)
+            template_tags.append(tag.hex().upper())
+        self.assertEqual(template_tags, ["82"])
+
     def test_simulated_connection_supports_real_scp03_secure_channel(self) -> None:
         with mock.patch.dict(os.environ, {CARD_BACKEND_ENV: "sim"}, clear=False):
             connection = create_card_connection(reader_index=0)

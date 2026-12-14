@@ -660,23 +660,12 @@ class SGP22Orchestrator:
             # Still no logical channel — fall back to basic.
             self._select_isd_r("INIT: SELECT ISD-R")
             return
-        # Fresh init: reset per-flow state and start the one-time
-        # handshake (TERMINAL CAPABILITY + logical channel bootstrap).
+        # Fresh init: reset per-flow state, establish a logical channel,
+        # and select ISD-R before sending any further eUICC command.
         self._es10b_logical_channel = 0
-        # TS 102 221 §11.1.19 TERMINAL CAPABILITY: declare eUICC support
-        # (tag 0x84) on the very first call. Some eUICC stacks gate ES10
-        # STORE DATA on the eUICC bit and latch the first TERMINAL
-        # CAPABILITY they receive.
-        try:
-            self.apdu_channel.send(
-                bytes.fromhex("80AA000005A903840101"),
-                "INIT: TERMINAL CAPABILITY",
-            )
-        except IOError:
-            pass
         # Open a logical channel and SELECT ISD-R on it FIRST, before
-        # ISD-R is ever selected on the basic channel. Selecting ISD-R
-        # on the basic channel first binds the AID to channel 0 and
+        # any other eUICC command, as required by SGP.22 §5.7.1. Selecting
+        # ISD-R on the basic channel first binds the AID to channel 0 and
         # causes subsequent MANAGE CHANNEL OPEN + SELECT ISD-R on the
         # supplementary channel to fail with 6999 (command not allowed).
         # When the logical-channel bootstrap succeeds, all ES10b traffic
@@ -693,16 +682,83 @@ class SGP22Orchestrator:
         # select ISD-R on the basic channel as a fallback.
         if self._es10b_logical_channel == 0:
             self._select_isd_r("INIT: SELECT ISD-R")
+        # TERMINAL CAPABILITY declares eUICC support (tag 0x84). Some
+        # eUICC stacks gate ES10 STORE DATA on this bit and latch the first
+        # TERMINAL CAPABILITY received. Send it only after ISD-R selection,
+        # on the same logical channel used for that selection.
+        cla = 0x80 | (self._es10b_logical_channel & 0x03)
+        try:
+            self.apdu_channel.send(
+                bytes([cla]) + bytes.fromhex("AA000005A903840101"),
+                "INIT: TERMINAL CAPABILITY",
+            )
+        except IOError:
+            pass
         self._phase_connect_complete = True
 
     def _select_isd_r(self, log_name: str) -> None:
         select_apdu = b"\x00\xA4\x04\x00" + bytes([len(self.cfg.AID_ISD_R)]) + self.cfg.AID_ISD_R
-        self.apdu_channel.send(select_apdu, log_name)
+        response = self.apdu_channel.send(select_apdu, log_name)
+        self._record_selected_isdr_svn(response)
 
     def _select_isd_r_on_channel(self, channel_number: int, log_name: str) -> None:
         cla = channel_number & 0x03
         select_apdu = bytes([cla, 0xA4, 0x04, 0x00, len(self.cfg.AID_ISD_R)]) + self.cfg.AID_ISD_R
-        self.apdu_channel.send(select_apdu, log_name)
+        response = self.apdu_channel.send(select_apdu, log_name)
+        self._record_selected_isdr_svn(response)
+
+    def _record_selected_isdr_svn(self, response: bytes) -> None:
+        """Parse SGP.22 §5.7.1 SVN from the selected ISD-R FCI, if present."""
+        self.state.selected_isdr_svn = b""
+        if not response:
+            return
+
+        tag, body, _raw, end = self._read_tlv(response, 0)
+        if tag != b"\x6F" or end != len(response):
+            raise ValueError("ISD-R SELECT returned malformed FCI data.")
+
+        selected_aid = None
+        svn = None
+        offset = 0
+        while offset < len(body):
+            tag, value, _raw, offset = self._read_tlv(body, offset)
+            if tag == b"\x84":
+                if selected_aid is not None:
+                    raise ValueError("ISD-R SELECT FCI contains a duplicate AID.")
+                selected_aid = value
+            elif tag == b"\xE0":
+                inner_offset = 0
+                while inner_offset < len(value):
+                    inner_tag, inner_value, _inner_raw, inner_offset = self._read_tlv(
+                        value, inner_offset
+                    )
+                    if inner_tag == b"\x82":
+                        if svn is not None or len(inner_value) != 3:
+                            raise ValueError("ISD-R SELECT FCI contains an invalid SVN.")
+                        svn = inner_value
+
+        if selected_aid is not None and selected_aid != bytes(self.cfg.AID_ISD_R):
+            raise ValueError("ISD-R SELECT FCI identifies a different application.")
+        self.state.selected_isdr_svn = svn or b""
+
+    def _validate_euicc_info1_svn(self, euicc_info1: bytes) -> None:
+        selected_svn = self.state.selected_isdr_svn
+        if not selected_svn:
+            return
+
+        tag, body, _raw, end = self._read_tlv(euicc_info1, 0)
+        if tag != b"\xBF\x20" or end != len(euicc_info1):
+            raise ValueError("GetEuiccInfo1 returned malformed data after ISD-R selection.")
+        svn = None
+        offset = 0
+        while offset < len(body):
+            field_tag, field_value, _field_raw, offset = self._read_tlv(body, offset)
+            if field_tag == b"\x82":
+                if svn is not None or len(field_value) != 3:
+                    raise ValueError("GetEuiccInfo1 contains an invalid SVN.")
+                svn = field_value
+        if svn is None or svn != selected_svn:
+            raise ValueError("ISD-R SELECT SVN does not match GetEuiccInfo1.")
 
     def _logical_es10b_enabled(self) -> bool:
         return bool(getattr(self.cfg, "ES10B_USE_LOGICAL_CHANNEL", False))
@@ -717,8 +773,8 @@ class SGP22Orchestrator:
         if self._logical_es10b_enabled() is False:
             return
 
-        # TERMINAL CAPABILITY is now sent once at ``_phase_connect`` with
-        # the minimal eUICC-support body. Re-issuing it here would be a
+        # TERMINAL CAPABILITY is sent once after ISD-R selection in
+        # ``_phase_connect``. Re-issuing it here would be a
         # duplicate per TS 102 221 §11.1.19, which strict eUICC stacks
         # reject; bootstrap proceeds straight to MANAGE CHANNEL.
         active_channel = 0
@@ -2652,6 +2708,7 @@ class SGP22Orchestrator:
             "HANDSHAKE: GetEuiccInfo1",
             allow_stk_retry=True,
         )
+        self._validate_euicc_info1_svn(euicc_info1)
         self._phase_smdp_card_challenge()
 
         auth_seed = self._initiate_authentication_with_provider(

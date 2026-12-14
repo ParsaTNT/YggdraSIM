@@ -188,3 +188,4 @@ class SCP11SessionState:
     stk_pending_channel_queue: List[bytes] = field(default_factory=list)
     stk_pending_channel_data: bytes = b""
     stk_last_channel_data_sent: int = 0
+    selected_isdr_svn: bytes = b""
