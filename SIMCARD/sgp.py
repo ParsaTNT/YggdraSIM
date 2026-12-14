@@ -2611,6 +2611,14 @@ class SgpLogic:
                 plaintext = session.bpp_bsp.demac_and_decrypt(members)
                 session.bpp_replace_session_keys_request = plaintext
                 replacement = self._parse_replace_session_keys_request(plaintext)
+                if len(replacement["ppkEnc"]) != len(session.bpp_bsp.c_algo.s_enc):
+                    raise ValueError(
+                        "ReplaceSessionKeys encryption key length does not match the active key."
+                    )
+                if len(replacement["ppkCmac"]) != len(session.bpp_bsp.m_algo.s_mac):
+                    raise ValueError(
+                        "ReplaceSessionKeys MAC key length does not match the active key."
+                    )
                 session.bpp_bsp = BspInstance(
                     replacement["ppkEnc"],
                     replacement["ppkCmac"],

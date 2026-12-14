@@ -696,6 +696,33 @@ class SimulatedConnectionTests(unittest.TestCase):
         self.assertEqual(parsed["ppkEnc"], ppk_enc)
         self.assertEqual(parsed["ppkCmac"], ppk_cmac)
 
+    def test_sgp_replace_session_keys_rejects_encryption_key_with_wrong_length(self) -> None:
+        old_keys = (bytes(range(16)), bytes(range(16, 32)), bytes(range(32, 48)))
+        invalid_replacements = {
+            "encryption": (bytes(range(15)), old_keys[1]),
+            "mac": (old_keys[0], bytes(range(15))),
+        }
+        for key_type, (ppk_enc, ppk_cmac) in invalid_replacements.items():
+            with self.subTest(key_type=key_type):
+                engine = SimulatedSimCardEngine()
+                session = engine.state.sgp_session
+                session.prepare_download_done = True
+                session.bpp_bsp = BspInstance(*old_keys)
+                replacement = wrap_tlv(
+                    "BF26",
+                    wrap_tlv(b"\x80", old_keys[2])
+                    + wrap_tlv(b"\x81", ppk_enc)
+                    + wrap_tlv(b"\x82", ppk_cmac),
+                )
+                protected = BspInstance(*old_keys).encrypt_and_mac_one(0x87, replacement)
+                payload = wrap_tlv("A2", protected)
+
+                response, sw1, sw2 = self._transmit_store_data_to_engine(engine, payload)
+
+                self.assertEqual((sw1, sw2), (0x90, 0x00))
+                self.assertTrue(response.startswith(bytes.fromhex("bf37")))
+                self.assertIsNot(engine.state.sgp_session, session)
+
     def test_default_dp_and_eim_config_mutations_queue_card_reread_refresh(self) -> None:
         engine = SimulatedSimCardEngine()
 
