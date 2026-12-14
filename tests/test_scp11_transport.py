@@ -7,6 +7,7 @@ from contextlib import redirect_stdout
 from unittest import mock
 
 from SCP11.transport import PcscApduChannel
+from SCP11.live.transport import PcscApduChannel as LivePcscApduChannel
 
 
 class FakePcscConnection:
@@ -42,6 +43,35 @@ class ScriptedPcscConnection:
 
 
 class PcscApduChannelLoggingTests(unittest.TestCase):
+    def test_live_store_data_chunks_include_le_and_preserve_short_length_boundary(self):
+        payload = bytes.fromhex("04820101") + (b"\xA5" * 257)
+        connection = ScriptedPcscConnection(
+            [(b"", 0x90, 0x00), (b"done", 0x90, 0x00)]
+        )
+        channel = LivePcscApduChannel.__new__(LivePcscApduChannel)
+        channel._conn = connection
+        channel._raw_apdu_logging = False
+
+        result = channel.send_chunked(
+            0x80,
+            0xE2,
+            0x91,
+            0x00,
+            payload,
+            "test STORE DATA",
+            chunk_size=0xFF,
+        )
+
+        first, second = (bytes(call) for call in connection.calls)
+        self.assertEqual(result, b"done")
+        self.assertEqual(len(connection.calls), 2)
+        self.assertEqual(first[:5], bytes.fromhex("80E21100FF"))
+        self.assertEqual(first[5:-1], payload[:0xFF])
+        self.assertEqual(first[-1], 0x00)
+        self.assertEqual(second[:5], bytes.fromhex("80E29101" + f"{len(payload) - 0xFF:02X}"))
+        self.assertEqual(second[5:-1], payload[0xFF:])
+        self.assertEqual(second[-1], 0x00)
+
     def test_cardbridge_relay_transport_is_not_exported(self):
         import SCP11.transport as transport
 
