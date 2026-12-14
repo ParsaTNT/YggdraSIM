@@ -255,6 +255,11 @@ class SgpLogic:
             return self._handle_set_default_dp_address(normalized)
         if len(normalized) > 0 and normalized[0] in (0x86, 0x87, 0x88, 0xA0, 0xA1, 0xA2, 0xA3):
             return self._handle_bpp_segment(normalized)
+        session = self.state.sgp_session
+        if session.prepare_download_done:
+            # SGP.22 §5.7.6: an unexpected STORE DATA TLV in an active BPP
+            # session is rejected without discarding the session context.
+            return b"", 0x6A, 0x88
         return b"", 0x6A, 0x80
 
     def _handle_profile_state_change(
