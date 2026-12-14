@@ -476,6 +476,7 @@ class SimSgpSession:
     bpp_section: str = ""
     bpp_section_remaining: int = -1
     bpp_configure_isdp_request: bytes = b""
+    bpp_profile_aid: str = ""
     bpp_store_metadata_request: bytes = b""
     bpp_store_metadata: dict[str, Any] = field(default_factory=dict)
     bpp_replace_session_keys_request: bytes = b""

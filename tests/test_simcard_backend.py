@@ -723,6 +723,102 @@ class SimulatedConnectionTests(unittest.TestCase):
                 self.assertTrue(response.startswith(bytes.fromhex("bf37")))
                 self.assertIsNot(engine.state.sgp_session, session)
 
+    def test_bpp_configure_isdp_validates_proprietary_data_and_reserves_aid(self) -> None:
+        engine = SimulatedSimCardEngine()
+        session = engine.state.sgp_session
+        session.prepare_download_done = True
+        session.bpp_bsp = BspInstance(bytes(range(16)), bytes(range(16, 32)), bytes(range(32, 48)))
+        proprietary_data = wrap_tlv("06", bytes.fromhex("2a03"))
+        request = wrap_tlv("BF24", wrap_tlv("B8", proprietary_data))
+        protected = BspInstance(
+            bytes(range(16)), bytes(range(16, 32)), bytes(range(32, 48))
+        ).encrypt_and_mac_one(0x87, request)
+
+        response, sw1, sw2 = self._transmit_store_data_to_engine(
+            engine, wrap_tlv("A0", protected)
+        )
+
+        self.assertEqual((sw1, sw2), (0x90, 0x00))
+        self.assertEqual(response, b"")
+        self.assertEqual(engine.state.sgp_session.bpp_configure_isdp_request, request)
+        self.assertTrue(engine.state.sgp_session.bpp_profile_aid)
+
+    def test_bpp_configure_isdp_rejects_proprietary_data_over_128_bytes(self) -> None:
+        engine = SimulatedSimCardEngine()
+        session = engine.state.sgp_session
+        session.prepare_download_done = True
+        session.bpp_bsp = BspInstance(bytes(range(16)), bytes(range(16, 32)), bytes(range(32, 48)))
+        proprietary_data = wrap_tlv("06", bytes.fromhex("2a03")) + wrap_tlv(
+            "a5", b"x" * 125
+        )
+        request = wrap_tlv("BF24", wrap_tlv("B8", proprietary_data))
+        protected = BspInstance(
+            bytes(range(16)), bytes(range(16, 32)), bytes(range(32, 48))
+        ).encrypt_and_mac_one(0x87, request)
+
+        response, sw1, sw2 = self._transmit_store_data_to_engine(
+            engine, wrap_tlv("A0", protected)
+        )
+
+        self.assertEqual((sw1, sw2), (0x90, 0x00))
+        self.assertTrue(response.startswith(bytes.fromhex("bf37")))
+        self.assertFalse(engine.state.sgp_session.prepare_download_done)
+
+    def test_bpp_store_metadata_rejects_duplicate_class_and_missing_owner(self) -> None:
+        from SIMCARD.state import SimProfileEntry
+
+        old_keys = (bytes(range(16)), bytes(range(16, 32)), bytes(range(32, 48)))
+        rows = {
+            "duplicate_iccid": (
+                "89881111111111111177",
+                b"\x02",
+                None,
+            ),
+            "unsupported_class": (
+                "89881111111111111185",
+                b"\x03",
+                None,
+            ),
+            "ppr_missing_owner": (
+                "89881111111111111185",
+                b"\x02",
+                b"\x00\x80",
+            ),
+        }
+        for case, (iccid, profile_class, ppr) in rows.items():
+            with self.subTest(case=case):
+                engine = SimulatedSimCardEngine()
+                session = engine.state.sgp_session
+                session.prepare_download_done = True
+                session.bpp_bsp = BspInstance(*old_keys)
+                if case == "duplicate_iccid":
+                    engine.state.profiles.append(
+                        SimProfileEntry(
+                            aid="A0000005591010FFFFFFFF8900000001",
+                            iccid=iccid,
+                            state="disabled",
+                            profile_class="operational",
+                        )
+                    )
+                fields = (
+                    wrap_tlv("5A", encode_iccid_ef(iccid))
+                    + wrap_tlv("91", b"Falcon Test")
+                    + wrap_tlv("92", b"M1 Profile")
+                    + wrap_tlv("95", profile_class)
+                )
+                if ppr is not None:
+                    fields += wrap_tlv("99", ppr)
+                request = wrap_tlv("BF25", fields)
+                protected = BspInstance(*old_keys).mac_only_one(0x88, request)
+
+                response, sw1, sw2 = self._transmit_store_data_to_engine(
+                    engine, wrap_tlv("A1", protected)
+                )
+
+                self.assertEqual((sw1, sw2), (0x90, 0x00))
+                self.assertTrue(response.startswith(bytes.fromhex("bf37")))
+                self.assertFalse(engine.state.sgp_session.prepare_download_done)
+
     def test_default_dp_and_eim_config_mutations_queue_card_reread_refresh(self) -> None:
         engine = SimulatedSimCardEngine()
 
@@ -2714,13 +2810,13 @@ metadata_overrides = {{
             self.assertEqual((sw1, sw2), (0x90, 0x00))
             _, sw1, sw2 = send_store_data_payload(connection, bpp_segments["a0"])
             self.assertEqual((sw1, sw2), (0x90, 0x00))
-            _, sw1, sw2 = send_store_data_payload(connection, bpp_segments["a1"])
+            metadata_response, sw1, sw2 = send_store_data_payload(connection, bpp_segments["a1"])
             self.assertEqual((sw1, sw2), (0x90, 0x00))
 
-            result_response, sw1, sw2 = send_store_data_payload(connection, bpp_segments["a3"])
-            self.assertEqual((sw1, sw2), (0x90, 0x00))
-            result_code, result_detail = parse_profile_install_result(result_response)
-            self.assertEqual(result_code, 5)
+            # Duplicate ICCIDs are rejected as soon as StoreMetadata identifies
+            # the conflict; the failed BPP session must not continue into A3.
+            result_code, result_detail = parse_profile_install_result(metadata_response)
+            self.assertEqual(result_code, 2)
             self.assertEqual(result_detail, 9)
 
     def test_simulated_connection_rejects_bpp_iccid_mismatch(self) -> None:

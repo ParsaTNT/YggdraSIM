@@ -2598,13 +2598,18 @@ class SgpLogic:
             if section == "a0":
                 plaintext = session.bpp_bsp.demac_and_decrypt(members)
                 self._validate_configure_isdp_request(plaintext)
+                if len(session.bpp_profile_aid) == 0:
+                    session.bpp_profile_aid = self._next_generated_profile_aid()
                 session.bpp_configure_isdp_request = plaintext
                 self._consume_bpp_section_bytes(members)
                 return b"", 0x90, 0x00
             if section == "a1":
                 plaintext = session.bpp_bsp.demac_only(members)
                 session.bpp_store_metadata_request = plaintext
-                session.bpp_store_metadata = self._parse_store_metadata_request(plaintext)
+                metadata = self._parse_store_metadata_request(plaintext)
+                if any(profile.iccid == metadata["iccid"] for profile in self.state.profiles):
+                    raise BppDuplicateIccidError("Profile ICCID already exists on simulated eUICC.")
+                session.bpp_store_metadata = metadata
                 self._consume_bpp_section_bytes(members)
                 return b"", 0x90, 0x00
             if section == "a2":
@@ -3993,9 +3998,49 @@ class SgpLogic:
         return members
 
     def _validate_configure_isdp_request(self, plaintext: bytes) -> None:
-        tag, _, _, end = read_tlv(plaintext, 0)
+        tag, body, _, end = read_tlv(plaintext, 0)
         if tag != bytes.fromhex("BF24") or end != len(plaintext):
             raise ValueError("Expected BF24 ConfigureISDPRequest.")
+        offset = 0
+        proprietary_data: bytes | None = None
+        while offset < len(body):
+            field_tag, field_value, _, next_offset = read_tlv(body, offset)
+            if field_tag != b"\xB8" or proprietary_data is not None:
+                raise ValueError("ConfigureISDPRequest contained an unsupported or duplicate field.")
+            proprietary_data = field_value
+            offset = next_offset
+        if proprietary_data is None:
+            return
+        encoded_sequence = tlv(b"\x30", proprietary_data)
+        if len(encoded_sequence) > 128:
+            raise ValueError("SM-DP+ proprietary data exceeds 128 encoded bytes.")
+        oid_tag, oid_value, _, oid_end = read_tlv(proprietary_data, 0)
+        if oid_tag != b"\x06" or not self._is_valid_der_oid(oid_value) or oid_end > len(proprietary_data):
+            raise ValueError("ConfigureISDPRequest proprietary data lacks a valid DP OID.")
+        offset = oid_end
+        while offset < len(proprietary_data):
+            _, _, _, next_offset = read_tlv(proprietary_data, offset)
+            if next_offset <= offset:
+                raise ValueError("ConfigureISDPRequest contains malformed proprietary data.")
+            offset = next_offset
+
+    @staticmethod
+    def _is_valid_der_oid(value: bytes) -> bool:
+        raw = bytes(value)
+        if not raw:
+            return False
+        offset = 0
+        while offset < len(raw):
+            if raw[offset] == 0x80:
+                return False
+            while offset < len(raw):
+                byte = raw[offset]
+                offset += 1
+                if byte & 0x80 == 0:
+                    break
+            else:
+                return False
+        return True
 
     def _parse_store_metadata_request(self, plaintext: bytes) -> dict[str, Any]:
         root_tag, root_value, _, end = read_tlv(plaintext, 0)
@@ -4007,6 +4052,8 @@ class SgpLogic:
             "profile_name": "",
             "profile_class": "operational",
             "notification_address": self._default_notification_address(),
+            "profile_owner": None,
+            "profile_policy_rules": [],
         }
         offset = 0
         while offset < len(root_value):
@@ -4019,17 +4066,100 @@ class SgpLogic:
                 result["profile_name"] = field_value.decode("utf-8", "ignore")
             elif field_tag == b"\x95":
                 class_map = {0: "test", 1: "provisioning", 2: "operational"}
-                result["profile_class"] = class_map.get(int.from_bytes(field_value, "big", signed=False), "operational")
+                if len(field_value) != 1 or field_value[0] not in class_map:
+                    raise ValueError("StoreMetadataRequest selected an unsupported ProfileClass.")
+                result["profile_class"] = class_map[field_value[0]]
             elif field_tag == bytes.fromhex("B6"):
                 notification_address = self._parse_notification_configuration_info(field_value)
                 if len(notification_address) > 0:
                     result["notification_address"] = notification_address
+            elif field_tag == bytes.fromhex("B7"):
+                if result["profile_owner"] is not None:
+                    raise ValueError("StoreMetadataRequest contains duplicate ProfileOwner data.")
+                result["profile_owner"] = self._parse_profile_owner(field_value)
+            elif field_tag == bytes.fromhex("99"):
+                if result["profile_policy_rules"]:
+                    raise ValueError("StoreMetadataRequest contains duplicate ProfilePolicyRules data.")
+                result["profile_policy_rules"] = self._decode_named_bit_string(field_value)
             offset = next_offset
         if len(result["profile_name"]) == 0 and len(result["service_provider"]) > 0:
             result["profile_name"] = result["service_provider"]
         if len(result["iccid"]) == 0:
             raise ValueError("StoreMetadataRequest did not contain ICCID.")
+        self._validate_profile_owner_policy(
+            result["profile_owner"], result["profile_policy_rules"]
+        )
         return result
+
+    @staticmethod
+    def _parse_profile_owner(value: bytes) -> dict[str, bytes | None]:
+        owner: dict[str, bytes | None] = {"mcc_mnc": None, "gid1": None, "gid2": None}
+        offset = 0
+        while offset < len(value):
+            field_tag, field_value, _, next_offset = read_tlv(value, offset)
+            if field_tag == b"\x80" and owner["mcc_mnc"] is None and len(field_value) == 3:
+                owner["mcc_mnc"] = field_value
+            elif field_tag in (b"\x81", b"\x82"):
+                name = "gid1" if field_tag == b"\x81" else "gid2"
+                if owner[name] is not None:
+                    raise ValueError("ProfileOwner contains duplicate GID data.")
+                owner[name] = field_value
+            else:
+                raise ValueError("ProfileOwner contains an invalid OperatorId field.")
+            offset = next_offset
+        if owner["mcc_mnc"] is None:
+            raise ValueError("ProfileOwner does not contain a three-byte MCC/MNC.")
+        return owner
+
+    def _validate_profile_owner_policy(
+        self,
+        owner: dict[str, bytes | None] | None,
+        ppr_ids: list[int],
+    ) -> None:
+        if not ppr_ids:
+            return
+        if owner is None:
+            raise ValueError("ProfileOwner is required when ProfilePolicyRules are provided.")
+        mcc_mnc = bytes(owner["mcc_mnc"] or b"")
+        if any(nibble == 0x0E for byte in mcc_mnc for nibble in (byte >> 4, byte & 0x0F)):
+            raise ValueError("ProfileOwner MCC/MNC cannot contain wildcard digits when PPRs are set.")
+        for ppr_id in ppr_ids:
+            matching_rules = [
+                rule
+                for rule in self.state.euicc_info.rules_authorisation_table
+                if ppr_id in rule.ppr_ids
+            ]
+            if not matching_rules or not any(
+                self._profile_owner_matches_operator(owner, operator)
+                for rule in matching_rules
+                for operator in rule.allowed_operators
+            ):
+                raise ValueError("ProfilePolicyRules are not authorised for the ProfileOwner.")
+
+    @staticmethod
+    def _profile_owner_matches_operator(
+        owner: dict[str, bytes | None],
+        operator: Any,
+    ) -> bool:
+        owner_mcc_mnc = bytes(owner["mcc_mnc"] or b"")
+        allowed_mcc_mnc = bytes(operator.mcc_mnc)
+        if len(owner_mcc_mnc) != 3 or len(allowed_mcc_mnc) != 3:
+            return False
+        for owner_byte, allowed_byte in zip(owner_mcc_mnc, allowed_mcc_mnc, strict=True):
+            for owner_nibble, allowed_nibble in (
+                (owner_byte >> 4, allowed_byte >> 4),
+                (owner_byte & 0x0F, allowed_byte & 0x0F),
+            ):
+                if allowed_nibble != 0x0E and owner_nibble != allowed_nibble:
+                    return False
+        for key in ("gid1", "gid2"):
+            allowed_gid = getattr(operator, key)
+            owner_gid = owner[key]
+            if allowed_gid is None and owner_gid is not None:
+                return False
+            if allowed_gid not in (None, b"") and allowed_gid != owner_gid:
+                return False
+        return True
 
     def _parse_notification_configuration_info(self, value: bytes) -> str:
         notification_address = ""
@@ -4112,7 +4242,7 @@ class SgpLogic:
         effective_iccid = requested_iccid or decoded_iccid or self._next_generated_iccid()
         if any(profile.iccid == effective_iccid for profile in self.state.profiles):
             raise BppDuplicateIccidError("Profile ICCID already exists on simulated eUICC.")
-        aid = self._next_generated_profile_aid()
+        aid = session.bpp_profile_aid or self._next_generated_profile_aid()
         if profile_image is not None:
             profile_image.iccid = effective_iccid
             profile_image.profile_name = str(profile_image.profile_name or "").strip() or profile_name
