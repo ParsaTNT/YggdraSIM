@@ -136,6 +136,7 @@ class SGP22Orchestrator:
     CANCEL_SESSION_REASON_POSTPONED = 1
     CANCEL_SESSION_REASON_TIMEOUT = 2
     CANCEL_SESSION_REASON_PPR_NOT_ALLOWED = 3
+    CANCEL_SESSION_REASON_METADATA_MISMATCH = 4
 
     def __init__(self, cfg: Any, apdu_channel: Any, profile_provider: Optional[Any] = None):
         self.cfg = cfg
@@ -3136,6 +3137,9 @@ class SGP22Orchestrator:
             print("[*] Provider authenticateClient payload parse failed (invalid smdpCertificate), fallback to local signing.")
             return None
         self.state.provider_smdp_certificate = smdp_certificate_raw
+        self.state.profile_metadata = self._decode_string_payload(
+            authenticate_response.profile_metadata or ""
+        )
         try:
             return PayloadBuilder.build_prepare_download_remote(
                 smdp_signed2_der=smdp_signed2_raw,
@@ -3201,6 +3205,17 @@ class SGP22Orchestrator:
         except Exception as error:
             raise RuntimeError(f"Provider getBoundProfilePackage failed: {error}") from error
 
+        try:
+            bpp_profile_metadata = self._extract_bpp_store_metadata(
+                self._decode_string_payload(response.bound_profile_package)
+            )
+        except (TypeError, ValueError) as error:
+            self._cancel_metadata_mismatch()
+            raise RuntimeError("Bound Profile Package metadata is invalid.") from error
+        if not self.state.profile_metadata or self.state.profile_metadata != bpp_profile_metadata:
+            self._cancel_metadata_mismatch()
+            raise RuntimeError("Profile metadata mismatch between ES9 responses.")
+
         self.state.bpp_b64 = response.bound_profile_package
         self.state.bpp_bytes = self._decode_string_payload(response.bound_profile_package)
         if len(self.state.bpp_bytes) == 0:
@@ -3212,6 +3227,38 @@ class SGP22Orchestrator:
         if len(structure_summary) > 0:
             print(f"[*] BPP structure: {structure_summary}")
         return True
+
+    def _extract_bpp_store_metadata(self, bpp_bytes: bytes) -> bytes:
+        root_tag, root_value, _, _ = self._read_tlv(bpp_bytes, 0)
+        if root_tag != bytes.fromhex("BF36"):
+            raise ValueError("Bound Profile Package has an invalid root tag.")
+
+        offset = 0
+        while offset < len(root_value):
+            tag, value, _, offset = self._read_tlv(root_value, offset)
+            if tag != b"\xA1":
+                continue
+            metadata_parts = []
+            child_offset = 0
+            while child_offset < len(value):
+                child_tag, child_value, _, child_offset = self._read_tlv(value, child_offset)
+                if child_tag != b"\x88" or len(child_value) <= 8:
+                    raise ValueError("Bound Profile Package StoreMetadata segment is invalid.")
+                metadata_parts.append(child_value[:-8])
+            if not metadata_parts:
+                raise ValueError("Bound Profile Package has no StoreMetadata data.")
+            return b"".join(metadata_parts)
+        raise ValueError("Bound Profile Package has no StoreMetadata section.")
+
+    def _cancel_metadata_mismatch(self) -> None:
+        cancel_response = self._send_cancel_session_request(
+            reason=self.CANCEL_SESSION_REASON_METADATA_MISMATCH
+        )
+        request = CancelSessionRequest(
+            transaction_id=self._encode_transaction_id(self.state.transaction_id),
+            cancel_session_response=self._b64encode(cancel_response),
+        )
+        self.profile_provider.cancel_session(request)
 
     def _parse_prepare_download_response(self, data: bytes) -> None:
         if len(data) < 3 or data[:2] != b"\xBF\x21":

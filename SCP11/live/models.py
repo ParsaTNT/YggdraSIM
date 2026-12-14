@@ -148,6 +148,7 @@ class SCP11SessionState:
     transaction_id: bytes = b""
     provider_transaction_id: str = ""
     provider_smdp_certificate: bytes = b""
+    profile_metadata: bytes = b""
     current_euicc_ci_pkid: str = ""
     card_challenge: bytes = b""
     server_challenge: bytes = b""
