@@ -123,6 +123,10 @@ except ImportError:
     )
 
 
+class ISDRSelectionError(RuntimeError):
+    """The LPA could not select ISD-R before starting an RSP procedure."""
+
+
 class SGP22Orchestrator:
     """Phase-based SCP11/SGP.22 orchestration with pluggable transport/provider."""
 
@@ -698,14 +702,19 @@ class SGP22Orchestrator:
 
     def _select_isd_r(self, log_name: str) -> None:
         select_apdu = b"\x00\xA4\x04\x00" + bytes([len(self.cfg.AID_ISD_R)]) + self.cfg.AID_ISD_R
-        response = self.apdu_channel.send(select_apdu, log_name)
-        self._record_selected_isdr_svn(response)
+        self._send_isd_r_select(select_apdu, log_name)
 
     def _select_isd_r_on_channel(self, channel_number: int, log_name: str) -> None:
         cla = channel_number & 0x03
         select_apdu = bytes([cla, 0xA4, 0x04, 0x00, len(self.cfg.AID_ISD_R)]) + self.cfg.AID_ISD_R
-        response = self.apdu_channel.send(select_apdu, log_name)
-        self._record_selected_isdr_svn(response)
+        self._send_isd_r_select(select_apdu, log_name)
+
+    def _send_isd_r_select(self, select_apdu: bytes, log_name: str) -> None:
+        try:
+            response = self.apdu_channel.send(select_apdu, log_name)
+            self._record_selected_isdr_svn(response)
+        except Exception:
+            raise ISDRSelectionError("The eUICC ISD-R selection failed.") from None
 
     def _record_selected_isdr_svn(self, response: bytes) -> None:
         """Parse SGP.22 §5.7.1 SVN from the selected ISD-R FCI, if present."""
