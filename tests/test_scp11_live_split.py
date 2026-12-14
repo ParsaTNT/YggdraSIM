@@ -653,6 +653,40 @@ class AllIsdrSelectFailureApduChannel(LogicalChannelCaptureApduChannel):
 
 
 class LiveSplitTests(unittest.TestCase):
+    def test_single_es10b_store_data_apdu_includes_le(self) -> None:
+        apdu = SGP22Orchestrator._build_es10b_store_data_apdu(bytes.fromhex("BF4300"))
+
+        self.assertEqual(apdu, bytes.fromhex("80E2910003BF430000"))
+
+    def test_personalization_store_data_chunks_include_le(self) -> None:
+        class CaptureChannel:
+            def __init__(self):
+                self.calls = []
+
+            def send(self, apdu, log_name):
+                self.calls.append((apdu, log_name))
+                return b""
+
+        channel = CaptureChannel()
+        config = SimpleNamespace(ES10B_USE_LOGICAL_CHANNEL=False)
+        orchestrator = SGP22Orchestrator(config, channel)
+        payload = bytes.fromhex("04820101") + (b"\xA5" * 257)
+
+        with redirect_stdout(io.StringIO()):
+            orchestrator._send_personalization_store_data(
+                payload,
+                "synthetic BPP block",
+                chunk_size=0xFF,
+            )
+
+        self.assertEqual(len(channel.calls), 2)
+        apdus = [call[0] for call in channel.calls]
+        self.assertEqual([apdu[2] for apdu in apdus], [0x11, 0x91])
+        self.assertEqual([apdu[3] for apdu in apdus], [0, 1])
+        self.assertEqual([apdu[4] for apdu in apdus], [0xFF, 6])
+        self.assertEqual(b"".join(apdu[5:-1] for apdu in apdus), payload)
+        self.assertTrue(all(apdu[-1] == 0 for apdu in apdus))
+
     def test_select_isdr_parses_euicc_svn_from_fci(self) -> None:
         aid = bytes.fromhex("A0000005591010FFFFFFFF8900000100")
         response = wrap_tlv(
@@ -1225,7 +1259,8 @@ class LiveSplitTests(unittest.TestCase):
         self.assertEqual(relay_calls[0][1][0], 0x80)
         self.assertEqual(relay_calls[0][1][1], 0xE2)
         self.assertEqual(relay_calls[0][1][2], 0x91)
-        self.assertEqual(relay_calls[0][1][5:], signed_package)
+        self.assertEqual(relay_calls[0][1][5:-1], signed_package)
+        self.assertEqual(relay_calls[0][1][-1], 0x00)
 
     def test_live_profile_state_package_chunks_large_signed_bf51(self):
         signed_package = wrap_tlv(
@@ -1272,7 +1307,8 @@ class LiveSplitTests(unittest.TestCase):
         self.assertEqual(relay_calls[-1][1][2], 0x91)
         self.assertEqual([call[1][3] for call in relay_calls], list(range(len(relay_calls))))
         self.assertTrue(all(call[1][4] <= 0xFF for call in relay_calls))
-        self.assertEqual(b"".join(call[1][5:] for call in relay_calls), signed_package)
+        self.assertEqual(b"".join(call[1][5:-1] for call in relay_calls), signed_package)
+        self.assertTrue(all(call[1][-1] == 0x00 for call in relay_calls))
 
     def test_live_eim_poll_request_uses_init_banner_metadata_cache(self):
         class NoReadApduChannel:

@@ -868,7 +868,9 @@ class SGP22Orchestrator:
         payload_length = len(payload)
         if payload_length > 0xFF:
             raise ValueError("ES10b StoreData payload exceeds short APDU length; use block chaining.")
-        return bytes([cla & 0xFF, 0xE2, p1 & 0xFF, p2 & 0xFF, payload_length]) + payload
+        # SGP.22 v2.7 §5.7.2 Table 47 defines short STORE DATA as
+        # CLA INS P1 P2 Lc Data Le, with Le='00'.
+        return bytes([cla & 0xFF, 0xE2, p1 & 0xFF, p2 & 0xFF, payload_length]) + payload + b"\x00"
 
     def _send_es10b_store_data_with_stk_mode(self, payload: bytes, log_name: str) -> bytes:
         # STK-mode last-resort path: cold-reset the transport, replay
@@ -4761,7 +4763,8 @@ class SGP22Orchestrator:
             p1 = 0x11
             if is_last_chunk:
                 p1 = 0x91
-            apdu = bytes([cla, 0xE2, p1, block & 0xFF, len(chunk)]) + chunk
+            # SGP.22 v2.7 §5.7.2 Table 47 requires Le='00' on each STORE DATA APDU.
+            apdu = bytes([cla, 0xE2, p1, block & 0xFF, len(chunk)]) + chunk + b"\x00"
             print(f"  > Block {block:02X} (Len={len(chunk)}) P1={p1:02X}")
             response = self.apdu_channel.send(apdu, f"{log_name} [Block {block}]")
             block += 1
