@@ -467,6 +467,7 @@ class SimSgpSession:
     euicc_signature2: bytes = b""
     euicc_otpk: bytes = b""
     euicc_ot_private_key: Any = None
+    euicc_otpk_smdp_entity: str = ""
     smdp_certificate: bytes = b""
     session_open: bool = False
     prepare_download_done: bool = False

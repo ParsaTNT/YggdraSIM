@@ -2432,12 +2432,37 @@ class SgpLogic:
         if validation_error is not None:
             return self._prepare_download_error(validation_error), 0x90, 0x00
 
-        euicc_ot_private_key = ec.generate_private_key(ec.SECP256R1())
-        euicc_otpk = euicc_ot_private_key.public_key().public_bytes(
-            serialization.Encoding.X962,
-            serialization.PublicFormat.UncompressedPoint,
+        pb_certificate = crypto_x509.load_der_x509_certificate(
+            bytes(parsed["smdp_certificate_der"])
         )
+        smdp_entity = self._certificate_smdp_entity(pb_certificate)
+        requested_otpk = bytes(parsed["bpp_euicc_otpk"])
+        stored_private_key = session.euicc_ot_private_key
+        stored_otpk = bytes(session.euicc_otpk or b"")
+        stored_public_key = b""
+        if isinstance(stored_private_key, ec.EllipticCurvePrivateKey):
+            stored_public_key = stored_private_key.public_key().public_bytes(
+                serialization.Encoding.X962,
+                serialization.PublicFormat.UncompressedPoint,
+            )
+        if (
+            len(requested_otpk) == 65
+            and requested_otpk == stored_otpk == stored_public_key
+            and isinstance(stored_private_key, ec.EllipticCurvePrivateKey)
+            and stored_private_key.curve.name in ("secp256r1", "prime256v1")
+            and session.euicc_otpk_smdp_entity == smdp_entity
+        ):
+            euicc_ot_private_key = stored_private_key
+            euicc_otpk = stored_otpk
+        else:
+            euicc_ot_private_key = ec.generate_private_key(ec.SECP256R1())
+            euicc_otpk = euicc_ot_private_key.public_key().public_bytes(
+                serialization.Encoding.X962,
+                serialization.PublicFormat.UncompressedPoint,
+            )
         euicc_signed2_inner = tlv("80", session.transaction_id) + tlv("5F49", euicc_otpk)
+        if parsed["hash_cc"]:
+            euicc_signed2_inner += tlv(b"\x81", bytes(parsed["hash_cc"]))
         euicc_signed2 = tlv("30", euicc_signed2_inner)
         euicc_signature2 = self._raw_ecdsa_signature(
             self._euicc_private_key,
@@ -2452,6 +2477,7 @@ class SgpLogic:
         session.euicc_signature2 = euicc_signature2
         session.euicc_otpk = euicc_otpk
         session.euicc_ot_private_key = euicc_ot_private_key
+        session.euicc_otpk_smdp_entity = smdp_entity
         session.smdp_certificate = bytes(parsed["smdp_certificate_der"])
         return response, 0x90, 0x00
 
@@ -3732,6 +3758,10 @@ class SgpLogic:
             return 0x02
         if not self._consumer_certificate_trusted(certificate):
             return 0x02
+        if self._strict_rsp_certificate_validation() and not self._rsp_certificate_valid(
+            certificate, "2.23.146.1.2.1.4"
+        ):
+            return 0x02
 
         root_ci_id = bytes(parsed.get("root_ci_id", b""))
         configured_ci_pkids = self._configured_ci_pkids()
@@ -3790,38 +3820,81 @@ class SgpLogic:
 
     def _parse_prepare_download_request(self, payload: bytes) -> dict[str, bytes] | None:
         try:
-            root_tag, root_value, _, _ = read_tlv(payload, 0)
-            if root_tag != bytes.fromhex("BF21"):
+            root_tag, root_value, _, root_end = read_tlv(payload, 0)
+            if root_tag != bytes.fromhex("BF21") or root_end != len(payload):
                 return None
             transaction_id = b""
             smdp_signed2_raw = b""
             smdp_signature = b""
+            cc_required: bool | None = None
+            bpp_euicc_otpk = b""
+            hash_cc = b""
             smdp_certificate_der = b""
-            sequence_count = 0
+            request_phase = 0
             offset = 0
             while offset < len(root_value):
                 field_tag, field_value, field_raw, next_offset = read_tlv(root_value, offset)
                 if field_tag == b"\x30":
-                    sequence_count += 1
-                    if sequence_count == 1:
+                    if request_phase == 0:
                         smdp_signed2_raw = field_raw
+                        signed2_phase = 0
                         inner_offset = 0
                         while inner_offset < len(field_value):
                             inner_tag, inner_value, _, inner_next = read_tlv(field_value, inner_offset)
                             if inner_tag == b"\x80":
+                                if signed2_phase != 0 or not 1 <= len(inner_value) <= 16:
+                                    return None
                                 transaction_id = inner_value
+                                signed2_phase = 1
+                            elif inner_tag == b"\x01":
+                                if signed2_phase != 1 or inner_value not in (b"\x00", b"\xff"):
+                                    return None
+                                cc_required = inner_value == b"\xff"
+                                signed2_phase = 2
+                            elif inner_tag == bytes.fromhex("5F49"):
+                                if signed2_phase != 2 or len(inner_value) != 65:
+                                    return None
+                                bpp_euicc_otpk = inner_value
+                                signed2_phase = 3
+                            else:
+                                return None
                             inner_offset = inner_next
-                    elif sequence_count == 2 and len(smdp_certificate_der) == 0:
+                        if signed2_phase < 2:
+                            return None
+                        request_phase = 1
+                    elif request_phase in (2, 3):
                         smdp_certificate_der = field_raw
+                        request_phase = 4
+                    else:
+                        return None
                 elif field_tag == bytes.fromhex("5F37"):
+                    if request_phase != 1 or smdp_signature:
+                        return None
                     smdp_signature = field_value
+                    request_phase = 2
+                elif field_tag == b"\x81":
+                    if request_phase != 2 or hash_cc or len(field_value) != 32:
+                        return None
+                    hash_cc = field_value
+                    request_phase = 3
+                else:
+                    return None
                 offset = next_offset
-            if len(transaction_id) == 0:
+            if (
+                not transaction_id
+                or cc_required is None
+                or not smdp_signature
+                or not smdp_certificate_der
+                or request_phase != 4
+                or (cc_required and not hash_cc)
+            ):
                 return None
             return {
                 "transaction_id": transaction_id,
                 "smdp_signed2_raw": smdp_signed2_raw,
                 "smdp_signature": smdp_signature,
+                "bpp_euicc_otpk": bpp_euicc_otpk,
+                "hash_cc": hash_cc,
                 "smdp_certificate_der": smdp_certificate_der,
             }
         except Exception:
@@ -3853,6 +3926,10 @@ class SgpLogic:
         if self._certificate_is_revoked(certificate):
             return 0x01
         if not self._consumer_certificate_trusted(certificate):
+            return 0x01
+        if self._strict_rsp_certificate_validation() and not self._rsp_certificate_valid(
+            certificate, "2.23.146.1.2.1.5"
+        ):
             return 0x01
         if self._prepare_download_certificate_continuation_valid(certificate_der, certificate, session) is False:
             return 0x01
@@ -3889,6 +3966,10 @@ class SgpLogic:
             previous_certificate = crypto_x509.load_der_x509_certificate(previous_der)
         except Exception:
             return False
+        if self._strict_rsp_certificate_validation():
+            current_identity = self._certificate_smdp_entity(certificate)
+            previous_identity = self._certificate_smdp_entity(previous_certificate)
+            return bool(current_identity) and current_identity == previous_identity
         current_aki = self._certificate_authority_key_identifier(certificate)
         previous_aki = self._certificate_authority_key_identifier(previous_certificate)
         if len(current_aki) == 0 or len(previous_aki) == 0:
@@ -3931,7 +4012,12 @@ class SgpLogic:
             return True
         try:
             root = crypto_x509.load_der_x509_certificate(root_der)
-            if self._certificate_subject_key_identifier(root) not in self._configured_ci_pkids():
+            root_ski = self._certificate_subject_key_identifier(root)
+            if root_ski not in self._configured_ci_pkids():
+                return False
+            if not root_ski or self._certificate_authority_key_identifier(certificate) != root_ski:
+                return False
+            if not self._certificate_subject_key_identifier(certificate):
                 return False
             if certificate.issuer != root.subject:
                 return False
@@ -3940,6 +4026,46 @@ class SgpLogic:
             return True
         except Exception:
             return False
+
+    def _strict_rsp_certificate_validation(self) -> bool:
+        return bool(
+            os.environ.get("YGGDRASIM_SIM_CI_CERT_PATH", "").strip() or self._ci_certificate_der
+        )
+
+    @staticmethod
+    def _certificate_smdp_entity(certificate: crypto_x509.Certificate) -> str:
+        try:
+            names = certificate.extensions.get_extension_for_oid(
+                ExtensionOID.SUBJECT_ALTERNATIVE_NAME
+            ).value
+        except Exception:
+            return ""
+        identities = [
+            name.value.dotted_string
+            for name in names
+            if isinstance(name, crypto_x509.RegisteredID)
+            and name.value.dotted_string == "2.999.10"
+        ]
+        return identities[0] if len(identities) == 1 else ""
+
+    @classmethod
+    def _rsp_certificate_valid(cls, certificate: crypto_x509.Certificate, role_oid: str) -> bool:
+        now = datetime.datetime.now(datetime.timezone.utc)
+        if not certificate.not_valid_before_utc <= now <= certificate.not_valid_after_utc:
+            return False
+        try:
+            key_usage = certificate.extensions.get_extension_for_oid(ExtensionOID.KEY_USAGE).value
+            policies = certificate.extensions.get_extension_for_oid(
+                ExtensionOID.CERTIFICATE_POLICIES
+            ).value
+        except Exception:
+            return False
+        policy_oids = {policy.policy_identifier.dotted_string for policy in policies}
+        return (
+            key_usage.digital_signature
+            and role_oid in policy_oids
+            and bool(cls._certificate_smdp_entity(certificate))
+        )
 
     def _build_euicc_signed1(
         self,
