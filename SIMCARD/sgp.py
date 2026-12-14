@@ -2462,7 +2462,7 @@ class SgpLogic:
             )
         euicc_signed2_inner = tlv("80", session.transaction_id) + tlv("5F49", euicc_otpk)
         if parsed["hash_cc"]:
-            euicc_signed2_inner += tlv(b"\x81", bytes(parsed["hash_cc"]))
+            euicc_signed2_inner += tlv(b"\x04", bytes(parsed["hash_cc"]))
         euicc_signed2 = tlv("30", euicc_signed2_inner)
         euicc_signature2 = self._raw_ecdsa_signature(
             self._euicc_private_key,
@@ -3872,7 +3872,7 @@ class SgpLogic:
                         return None
                     smdp_signature = field_value
                     request_phase = 2
-                elif field_tag == b"\x81":
+                elif field_tag == b"\x04":
                     if request_phase != 2 or hash_cc or len(field_value) != 32:
                         return None
                     hash_cc = field_value

@@ -28,6 +28,7 @@ from SIMCARD.bsp import BspInstance
 from SIMCARD.engine import SimulatedSimCardEngine
 from SIMCARD.etsi_fs import next_generated_profile_aid
 from SIMCARD.profile_import import import_profile_artifact
+from SIMCARD.sgp import SgpLogic
 from SIMCARD.toolkit import REFRESH_COMMAND
 from SIMCARD.utils import encode_iccid_ef, encode_imsi_ef
 from SCP03.config import Config
@@ -502,6 +503,7 @@ def build_prepare_download_payload(
     cert_der: bytes,
     cert_private_key: ec.EllipticCurvePrivateKey,
     smdp_signed2_raw: bytes | None = None,
+    hash_cc: bytes | None = None,
     signature_override: bytes | None = None,
 ) -> bytes:
     signed2 = (
@@ -515,7 +517,10 @@ def build_prepare_download_payload(
         if signature_override is not None
         else ecdsa_raw_signature(cert_private_key, signed_material)
     )
-    return wrap_tlv("BF21", signed2 + wrap_tlv("5F37", signature) + bytes(cert_der))
+    payload = signed2 + wrap_tlv("5F37", signature)
+    if hash_cc is not None:
+        payload += wrap_tlv(b"\x04", hash_cc)
+    return wrap_tlv("BF21", payload + bytes(cert_der))
 
 
 def build_signed_bpp_segments(
@@ -1090,6 +1095,29 @@ class SimulatedConnectionTests(unittest.TestCase):
             self.assertEqual((sw1, sw2), (0x90, 0x00))
             self.assertTrue(prepare_response.startswith(bytes.fromhex("BF21")))
             self.assertGreater(len(find_first_tlv(prepare_response, "5F49")), 0)
+
+    def test_prepare_download_hash_cc_uses_universal_octet_string_tag(self) -> None:
+        transaction_id = bytes.fromhex("30415263748596A7B8C9DAEBFC0D1E2F")
+        signing_key = ec.generate_private_key(ec.SECP256R1())
+        hash_cc = bytes.fromhex("D25889EB80661797AB888BA20E60DE55F5CA309FF1D55151C09A15521BCA684E")
+        smdp_signed2 = wrap_tlv(
+            b"\x30", wrap_tlv(b"\x80", transaction_id) + wrap_tlv(b"\x01", b"\xFF")
+        )
+        payload = build_prepare_download_payload(
+            transaction_id=transaction_id,
+            euicc_signature1=b"\x11" * 64,
+            cert_der=wrap_tlv(b"\x30", b"\x00"),
+            cert_private_key=signing_key,
+            smdp_signed2_raw=smdp_signed2,
+            hash_cc=hash_cc,
+        )
+        logic = object.__new__(SgpLogic)
+        parsed = logic._parse_prepare_download_request(payload)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["hash_cc"], hash_cc)
+
+        context_tag_hash = payload.replace(b"\x04\x20" + hash_cc, b"\x81\x20" + hash_cc)
+        self.assertIsNone(logic._parse_prepare_download_request(context_tag_hash))
 
     def test_get_eid_rejects_empty_and_unsupported_tag_lists(self) -> None:
         with mock.patch.dict(os.environ, {CARD_BACKEND_ENV: "sim"}, clear=False):
