@@ -192,6 +192,11 @@ def _serialize_state(state: SimCardState) -> dict[str, Any]:
             "additional_pp_versions_hex": [
                 bytes(item).hex().upper() for item in state.euicc_info.additional_pp_versions
             ],
+            "euicc_minimum_security_level_hex": (
+                bytes(state.euicc_info.euicc_minimum_security_level).hex().upper()
+                if state.euicc_info.euicc_minimum_security_level is not None
+                else None
+            ),
         },
         "configured_data": {
             "root_smds_address": str(state.configured_data.root_smds_address),
@@ -336,6 +341,11 @@ def apply_euicc_state_payload(
             state.euicc_info.uicc_capability_bits = [int(item) for item in euicc_info.get("uicc_capability_bits", [])]
         if "rsp_capability_bits" in euicc_info:
             state.euicc_info.rsp_capability_bits = [int(item) for item in euicc_info.get("rsp_capability_bits", [])]
+        if "euicc_minimum_security_level_hex" in euicc_info:
+            encoded_msl = euicc_info.get("euicc_minimum_security_level_hex")
+            state.euicc_info.euicc_minimum_security_level = (
+                _hex_bytes(encoded_msl, fallback=b"") if encoded_msl else None
+            )
         if "euicc_category" in euicc_info:
             state.euicc_info.euicc_category = int(euicc_info.get("euicc_category", state.euicc_info.euicc_category))
         if "forbidden_profile_policy_bits" in euicc_info:

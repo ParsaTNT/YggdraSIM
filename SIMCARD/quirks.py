@@ -30,6 +30,7 @@ _BYTE_FIELDS = {
     "ts102241_version",
     "globalplatform_version",
     "pp_version",
+    "euicc_minimum_security_level",
     "euicc_ci_pkid",
     "eim_public_key_data",
     "trusted_tls_public_key_data",

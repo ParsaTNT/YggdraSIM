@@ -160,6 +160,10 @@ class SgpLogic:
         if normalized == bytes.fromhex("BF2000"):
             return self._build_euicc_info1_response(), 0x90, 0x00
         if normalized == bytes.fromhex("BF2200"):
+            try:
+                self._validate_euicc_info2_configuration()
+            except ValueError:
+                return b"", 0x6A, 0x80
             return self._build_euicc_info2_response(), 0x90, 0x00
         if normalized.startswith(bytes.fromhex("BF2D")):
             return self._handle_get_profiles_info(normalized)
@@ -1825,30 +1829,25 @@ class SgpLogic:
         self._ensure_metadata_defaults()
         info = self.state.euicc_info
         pkids = self._configured_ci_pkids()
-        ext_card_resources = tlv("81", self._encode_uint(self._dynamic_installed_apps_count()))
+        ext_card_resources = tlv("81", self._encode_uint(0))
         ext_card_resources += tlv("82", self._encode_uint(self._dynamic_free_nvm()))
         ext_card_resources += tlv("83", self._encode_uint(self._dynamic_free_ram()))
-
-        iot_specific_info = b"".join(
-            tlv("04", bytes(version))
-            for version in info.iot_specific_info.iot_versions
-            if len(bytes(version)) > 0
-        )
-        if len(iot_specific_info) > 0:
-            iot_specific_info = tlv("A0", iot_specific_info)
-        if info.iot_specific_info.ecall_supported:
-            iot_specific_info += tlv("81", b"")
-        if info.iot_specific_info.fallback_supported:
-            iot_specific_info += tlv("82", b"")
 
         value = tlv("81", bytes(info.profile_version))
         value += tlv("82", bytes(info.svn))
         value += tlv("83", bytes(info.firmware_version))
         value += tlv("84", ext_card_resources)
         value += tlv("85", self._encode_named_bit_string(info.uicc_capability_bits))
-        value += tlv("86", bytes(info.ts102241_version))
-        value += tlv("87", bytes(info.globalplatform_version))
-        value += tlv("88", self._encode_named_bit_string(info.rsp_capability_bits))
+        if info.ts102241_version:
+            value += tlv("86", bytes(info.ts102241_version))
+        if info.globalplatform_version and bytes(info.globalplatform_version) != bytes.fromhex(
+            "020300"
+        ):
+            value += tlv("87", bytes(info.globalplatform_version))
+        rsp_capabilities = set(info.rsp_capability_bits)
+        if self._dynamic_free_nvm() == 0:
+            rsp_capabilities.discard(0)
+        value += tlv("88", self._encode_named_bit_string(sorted(rsp_capabilities)))
         value += tlv("A9", b"".join(tlv("04", pkid) for pkid in pkids))
         value += tlv("AA", b"".join(tlv("04", pkid) for pkid in pkids))
         value += tlv("8B", bytes([int(info.euicc_category) & 0xFF]))
@@ -1857,9 +1856,17 @@ class SgpLogic:
         value += tlv("0C", str(info.sas_accreditation_number).encode("utf-8"))
         if len(info.additional_pp_versions) > 0:
             value += tlv("AF", b"".join(tlv("04", bytes(version)) for version in info.additional_pp_versions))
-        value += tlv("90", bytes([int(info.ipa_mode) & 0xFF]))
-        value += tlv("B4", iot_specific_info)
+        if 27 in info.rsp_capability_bits:
+            value += tlv("95", bytes(info.euicc_minimum_security_level or b""))
         return tlv("BF22", value)
+
+    def _validate_euicc_info2_configuration(self) -> None:
+        """Reject inconsistent SGP.22 v2.7 MSL capability data before encoding."""
+        info = self.state.euicc_info
+        msl_enabled = 27 in info.rsp_capability_bits
+        msl_value = bytes(info.euicc_minimum_security_level or b"")
+        if msl_enabled != (len(msl_value) == 1):
+            raise ValueError("MSL capability and minimum security level data must be configured together")
 
     def _build_configured_data_response(self) -> bytes:
         self._ensure_metadata_defaults()
@@ -2050,19 +2057,6 @@ class SgpLogic:
             if str(profile.state).strip().lower() == "enabled":
                 return profile
         return None
-
-    def _dynamic_installed_apps_count(self) -> int:
-        base_count = max(0, int(self.state.euicc_info.ext_card_resources.system_apps_count))
-        total = base_count + len(self.state.profiles)
-        active_profile = self._active_profile()
-        if active_profile is None or active_profile.profile_image is None:
-            return total
-        paths = {tuple(node.path) for node in active_profile.profile_image.nodes}
-        if ("MF", "ADF.USIM") in paths:
-            total += 1
-        if ("MF", "ADF.ISIM") in paths:
-            total += 1
-        return total
 
     def _dynamic_profile_storage_bytes(self) -> int:
         total = 0

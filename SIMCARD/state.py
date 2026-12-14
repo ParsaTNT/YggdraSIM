@@ -530,6 +530,7 @@ class SimEuiccInfoConfig:
     ext_card_resources: SimEuiccExtCardResources = field(default_factory=SimEuiccExtCardResources)
     iot_specific_info: SimIotSpecificInfo = field(default_factory=SimIotSpecificInfo)
     additional_pp_versions: list[bytes] = field(default_factory=lambda: [bytes.fromhex("030301")])
+    euicc_minimum_security_level: bytes | None = None
 
 
 @dataclass

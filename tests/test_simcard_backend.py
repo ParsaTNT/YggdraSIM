@@ -1296,11 +1296,8 @@ class SimulatedConnectionTests(unittest.TestCase):
             self.assertEqual((sw1, sw2), (0x90, 0x00))
             detail_lines = build_euicc_info2_detail_lines(bytes(info2_response))
             validation_lines = build_euicc_info2_validation_lines(bytes(info2_response))
-            self.assertTrue(any(label == "IPA Mode" for _, label, _ in detail_lines))
-            self.assertTrue(any(label == "IoT Specific Info" for _, label, _ in detail_lines))
-            self.assertTrue(
-                any(label == "SGP.32 Validation" and value == "PASS" for _, label, value in validation_lines)
-            )
+            self.assertFalse(any(label in {"IPA Mode", "IoT Specific Info"} for _, label, _ in detail_lines))
+            self.assertFalse(any(label == "SGP.32 Validation" for _, label, _ in validation_lines))
 
             configured_response, sw1, sw2 = connection.transmit(list(bytes.fromhex("80E2910003BF3C00")))
             self.assertEqual((sw1, sw2), (0x90, 0x00))
@@ -1434,9 +1431,8 @@ metadata_overrides = {{
                 info2_response, sw1, sw2 = connection.transmit(list(bytes.fromhex("80E2910003BF2200")))
                 self.assertEqual((sw1, sw2), (0x90, 0x00))
                 detail_lines = build_euicc_info2_detail_lines(bytes(info2_response))
-                self.assertTrue(
-                    any(label == "IPA Mode" and "ipad" in value.lower() for _, label, value in detail_lines)
-                )
+                self.assertFalse(any(label == "IPA Mode" for _, label, _ in detail_lines))
+                self.assertFalse(any(label == "IoT Specific Info" for _, label, _ in detail_lines))
                 self.assertIn(bytes.fromhex(root_ci_pkid), bytes(info2_response))
 
                 configured_response, sw1, sw2 = connection.transmit(list(bytes.fromhex("80E2910003BF3C00")))
@@ -1954,7 +1950,8 @@ metadata_overrides = {{
                 extract_nested_tlv_value(bytes(info2_after_install), "84", "82"),
                 "big",
             )
-            self.assertGreater(installed_apps_after, installed_apps_before)
+            self.assertEqual(installed_apps_before, 0)
+            self.assertEqual(installed_apps_after, 0)
             self.assertLess(free_nvm_after, free_nvm_before)
 
             self._complete_queued_refresh(connection)
