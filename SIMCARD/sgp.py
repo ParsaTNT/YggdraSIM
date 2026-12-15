@@ -86,6 +86,10 @@ class BppProfileInterpretationError(ValueError):
     pass
 
 
+class BppIncorrectInputError(ValueError):
+    pass
+
+
 class ProfileInstallationStorageError(RuntimeError):
     """An installed profile could not be persisted."""
 
@@ -2723,6 +2727,8 @@ class SgpLogic:
             return self._install_failure(section, 9), 0x90, 0x00
         except BppIccidMismatchError:
             return self._install_failure(section, 13), 0x90, 0x00
+        except BppIncorrectInputError:
+            return self._install_failure(section, 1), 0x90, 0x00
         except BspCryptoError:
             return self._install_failure(section, 8), 0x90, 0x00
         except ValueError:
@@ -4238,7 +4244,7 @@ class SgpLogic:
             return
         encoded_sequence = tlv(b"\x30", proprietary_data)
         if len(encoded_sequence) > 128:
-            raise ValueError("SM-DP+ proprietary data exceeds 128 encoded bytes.")
+            raise BppIncorrectInputError("SM-DP+ proprietary data exceeds 128 encoded bytes.")
         oid_tag, oid_value, _, oid_end = read_tlv(proprietary_data, 0)
         if oid_tag != b"\x06" or not self._is_valid_der_oid(oid_value) or oid_end > len(proprietary_data):
             raise ValueError("ConfigureISDPRequest proprietary data lacks a valid DP OID.")
