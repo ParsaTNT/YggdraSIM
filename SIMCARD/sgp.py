@@ -3562,17 +3562,21 @@ class SgpLogic:
         notification_address = (
             str(profile.notification_address or "").strip() or self._default_notification_address()
         )
-        payload = self._profile_installation_result(
-            success=True,
-            result_code=0,
-            result_detail=0,
-            aid=bytes.fromhex(profile.aid),
-            seq_number=seq_number,
-            operation=operation,
-            iccid=profile.iccid,
-            notification_address=notification_address,
-        )
-        if operation != self.NOTIF_INSTALL:
+        if operation == self.NOTIF_INSTALL:
+            notification_address = (
+                str(self.state.sgp_session.server_address or "").strip() or notification_address
+            )
+            payload = self._profile_installation_result(
+                success=True,
+                result_code=0,
+                result_detail=0,
+                aid=bytes.fromhex(profile.aid),
+                seq_number=seq_number,
+                operation=operation,
+                iccid=profile.iccid,
+                notification_address=notification_address,
+            )
+        else:
             metadata = self._notification_metadata_tlv(
                 seq_number=seq_number, operation=operation, iccid=profile.iccid,
                 notification_address=notification_address,
@@ -3630,6 +3634,8 @@ class SgpLogic:
             final_result = tlv("A1", tlv("80", encode_der_integer(result_code))
                                + tlv("81", encode_der_integer(result_detail)))
         smdp_oid = bytes.fromhex("060388370A")
+        if session.prepare_download_done and not session.smdp_certificate:
+            raise ValueError("The prepared session has no profile binding certificate.")
         if session.smdp_certificate:
             certificate = crypto_x509.load_der_x509_certificate(session.smdp_certificate)
             entity = self._certificate_smdp_entity(certificate)

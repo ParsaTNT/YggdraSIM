@@ -380,7 +380,9 @@ def transmit_wrapped(connection, session: Scp03Session, apdu_hex: str) -> tuple[
     return session.unwrap_response(bytes(data), sw1, sw2), sw1, sw2
 
 
-def build_self_signed_cert_and_key(common_name: str) -> tuple[bytes, ec.EllipticCurvePrivateKey]:
+def build_self_signed_cert_and_key(
+    common_name: str, *, smdp_oid: str | None = None
+) -> tuple[bytes, ec.EllipticCurvePrivateKey]:
     private_key = ec.generate_private_key(ec.SECP256R1())
     name = crypto_x509.Name(
         [
@@ -390,7 +392,7 @@ def build_self_signed_cert_and_key(common_name: str) -> tuple[bytes, ec.Elliptic
         ]
     )
     now = datetime.datetime.now(datetime.timezone.utc)
-    certificate = (
+    builder = (
         crypto_x509.CertificateBuilder()
         .subject_name(name)
         .issuer_name(name)
@@ -398,8 +400,15 @@ def build_self_signed_cert_and_key(common_name: str) -> tuple[bytes, ec.Elliptic
         .serial_number(crypto_x509.random_serial_number())
         .not_valid_before(now - datetime.timedelta(days=1))
         .not_valid_after(now + datetime.timedelta(days=365))
-        .sign(private_key, hashes.SHA256())
     )
+    if smdp_oid is not None:
+        builder = builder.add_extension(
+            crypto_x509.SubjectAlternativeName(
+                [crypto_x509.RegisteredID(crypto_x509.ObjectIdentifier(smdp_oid))]
+            ),
+            critical=False,
+        )
+    certificate = builder.sign(private_key, hashes.SHA256())
     return certificate.public_bytes(serialization.Encoding.DER), private_key
 
 
@@ -752,6 +761,9 @@ class SimulatedConnectionTests(unittest.TestCase):
         engine = SimulatedSimCardEngine()
         session = engine.state.sgp_session
         session.prepare_download_done = True
+        session.smdp_certificate, _ = build_self_signed_cert_and_key(
+            "Configure ISDP DPpb", smdp_oid="2.999.10"
+        )
         session.bpp_bsp = BspInstance(bytes(range(16)), bytes(range(16, 32)), bytes(range(32, 48)))
         proprietary_data = wrap_tlv("06", bytes.fromhex("2a03")) + wrap_tlv(
             "a5", b"x" * 125
@@ -795,6 +807,9 @@ class SimulatedConnectionTests(unittest.TestCase):
                 engine = SimulatedSimCardEngine()
                 session = engine.state.sgp_session
                 session.prepare_download_done = True
+                session.smdp_certificate, _ = build_self_signed_cert_and_key(
+                    "Store Metadata DPpb", smdp_oid="2.999.10"
+                )
                 session.bpp_bsp = BspInstance(*old_keys)
                 if case == "duplicate_iccid":
                     engine.state.profiles.append(
@@ -2481,7 +2496,9 @@ metadata_overrides = {{
 
                 transaction_id = bytes.fromhex("2233445566778899AABBCCDDEEFF0011")
                 server_address = "dpp1.esim.example.test"
-                cert_der, cert_private_key = build_self_signed_cert_and_key("Notification Target DPpb")
+                cert_der, cert_private_key = build_self_signed_cert_and_key(
+                    "Notification Target DPpb", smdp_oid="2.999.10"
+                )
                 auth_payload = build_authenticate_server_payload(
                     transaction_id=transaction_id,
                     euicc_challenge=extract_euicc_challenge(challenge),
@@ -2764,7 +2781,9 @@ metadata_overrides = {{
             self.assertEqual((sw1, sw2), (0x90, 0x00))
 
             transaction_id = bytes.fromhex("FFEEDDCCBBAA00998877665544332211")
-            cert_der, cert_private_key = build_self_signed_cert_and_key("Tamper DPpb")
+            cert_der, cert_private_key = build_self_signed_cert_and_key(
+                "Tamper DPpb", smdp_oid="2.999.10"
+            )
             auth_payload = build_authenticate_server_payload(
                 transaction_id=transaction_id,
                 euicc_challenge=extract_euicc_challenge(challenge),
@@ -2827,7 +2846,9 @@ metadata_overrides = {{
             self.assertEqual((sw1, sw2), (0x90, 0x00))
 
             transaction_id = bytes.fromhex("11223344556677889900AABBCCDDEEFF")
-            cert_der, cert_private_key = build_self_signed_cert_and_key("Duplicate ICCID DPauth")
+            cert_der, cert_private_key = build_self_signed_cert_and_key(
+                "Duplicate ICCID DPauth", smdp_oid="2.999.10"
+            )
             auth_payload = build_authenticate_server_payload(
                 transaction_id=transaction_id,
                 euicc_challenge=extract_euicc_challenge(challenge),
@@ -2884,7 +2905,9 @@ metadata_overrides = {{
             self.assertEqual((sw1, sw2), (0x90, 0x00))
 
             transaction_id = bytes.fromhex("99AABBCCDDEEFF001122334455667788")
-            cert_der, cert_private_key = build_self_signed_cert_and_key("Mismatch ICCID DPauth")
+            cert_der, cert_private_key = build_self_signed_cert_and_key(
+                "Mismatch ICCID DPauth", smdp_oid="2.999.10"
+            )
             auth_payload = build_authenticate_server_payload(
                 transaction_id=transaction_id,
                 euicc_challenge=extract_euicc_challenge(challenge),

@@ -560,6 +560,8 @@ def apply_euicc_state_payload(
             pass
     retained_sequences = [entry.seq_number for entry in state.notifications]
     retained_sequences.extend(entry.seq_number for entry in state.euicc_package_results)
+    if len(retained_sequences) != len(set(retained_sequences)):
+        raise ValueError("Duplicate retained notification sequence.")
     if retained_sequences:
         state.next_notification_seq = max(state.next_notification_seq, max(retained_sequences) + 1)
 
