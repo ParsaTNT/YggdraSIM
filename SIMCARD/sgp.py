@@ -81,7 +81,11 @@ class BppProfileInterpretationError(ValueError):
     pass
 
 
-class ProfileInstallationResultStorageError(RuntimeError):
+class ProfileInstallationStorageError(RuntimeError):
+    """An installed profile could not be persisted."""
+
+
+class ProfileInstallationResultStorageError(ProfileInstallationStorageError):
     """An installation result could not be persisted."""
 
 
@@ -2679,7 +2683,7 @@ class SgpLogic:
                         raise
                     return notification.payload, 0x90, 0x00
                 return b"", 0x90, 0x00
-        except ProfileInstallationResultStorageError:
+        except ProfileInstallationStorageError:
             raise
         except BppProfileInterpretationError:
             return self._install_failure(section, 12), 0x90, 0x00
@@ -4465,7 +4469,10 @@ class SgpLogic:
         )
         self.state.profiles.append(profile)
         rebuild_runtime_filesystem(self.state)
-        self._sync_profile_store()
+        if not self._sync_profile_store():
+            self.state.profiles.remove(profile)
+            self.state.profile_state_consistent = False
+            raise ProfileInstallationStorageError("The installed profile could not be stored.")
         return profile
 
     def _validate_installed_profile_owner(self, image: Any, owner: Any) -> None:
