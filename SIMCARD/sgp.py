@@ -4366,7 +4366,9 @@ class SgpLogic:
         if not ppr_ids:
             return
         if owner is None:
-            raise ValueError("ProfileOwner is required when ProfilePolicyRules are provided.")
+            raise BppIncorrectInputError(
+                "ProfileOwner is required when ProfilePolicyRules are provided."
+            )
         mcc_mnc = bytes(owner["mcc_mnc"] or b"")
         if any(nibble == 0x0E for byte in mcc_mnc for nibble in (byte >> 4, byte & 0x0F)):
             raise ValueError("ProfileOwner MCC/MNC cannot contain wildcard digits when PPRs are set.")
