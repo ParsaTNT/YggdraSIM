@@ -94,6 +94,10 @@ class BppUnsupportedProfileClassError(ValueError):
     pass
 
 
+class BppPolicyNotAllowedError(ValueError):
+    pass
+
+
 class ProfileInstallationStorageError(RuntimeError):
     """An installed profile could not be persisted."""
 
@@ -2735,6 +2739,8 @@ class SgpLogic:
             return self._install_failure(section, 1), 0x90, 0x00
         except BppUnsupportedProfileClassError:
             return self._install_failure(section, 6), 0x90, 0x00
+        except BppPolicyNotAllowedError:
+            return self._install_failure(section, 15), 0x90, 0x00
         except BspCryptoError:
             return self._install_failure(section, 8), 0x90, 0x00
         except ValueError:
@@ -4375,7 +4381,9 @@ class SgpLogic:
                 for rule in matching_rules
                 for operator in rule.allowed_operators
             ):
-                raise ValueError("ProfilePolicyRules are not authorised for the ProfileOwner.")
+                raise BppPolicyNotAllowedError(
+                    "ProfilePolicyRules are not authorised for the ProfileOwner."
+                )
 
     @staticmethod
     def _profile_owner_matches_operator(
