@@ -125,6 +125,10 @@ except ImportError:
     )
 
 
+class ServerAddressMismatchError(ValueError):
+    """The signed server address does not match the requested target."""
+
+
 class ISDRSelectionError(RuntimeError):
     """The LPA could not select ISD-R before starting an RSP procedure."""
 
@@ -2804,7 +2808,7 @@ class SGP22Orchestrator:
             not isinstance(signed_server_address, str)
             or signed_server_address.casefold() != smdp_address.casefold()
         ):
-            raise ValueError(
+            raise ServerAddressMismatchError(
                 "SM-DP+ server address in serverSigned1 does not match the requested address."
             )
 
