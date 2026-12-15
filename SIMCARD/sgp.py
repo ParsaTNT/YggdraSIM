@@ -19,6 +19,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric import utils as asym_utils
 from cryptography.x509.oid import ExtensionOID, NameOID
 from pySim.esim import rsp
+from pySim.utils import dec_plmn
 from yggdrasim_common.card_backend import get_sim_eim_identity_path
 from yggdrasim_common.inventory_crypto import read_secret_file_bytes
 from yggdrasim_common.runtime_paths import ensure_seeded_workspace_file, runtime_root
@@ -47,6 +48,7 @@ from SIMCARD.state import (
 )
 from SIMCARD.utils import (
     decode_bcd_digits,
+    decode_imsi_ef,
     encode_iccid_ef,
     encode_length,
     find_first_tlv,
@@ -4351,14 +4353,13 @@ class SgpLogic:
             )
         except ValueError as error:
             raise BppProfileInterpretationError(str(error)) from error
-        decoded_iccid = ""
-        if profile_image is not None:
-            decoded_iccid = str(profile_image.iccid or "").strip()
-        if len(requested_iccid) > 0 and len(decoded_iccid) > 0 and requested_iccid != decoded_iccid:
-            raise BppIccidMismatchError("StoreMetadata ICCID did not match decoded profile ICCID.")
         if profile_image is None or not profile_image.nodes:
             raise ValueError("Profile interpreter produced no filesystem image.")
-        effective_iccid = requested_iccid or decoded_iccid or self._next_generated_iccid()
+        iccid_node = self._find_profile_image_node(profile_image, ("MF", "EF.ICCID"))
+        if not requested_iccid or iccid_node is None or iccid_node.data != encode_iccid_ef(requested_iccid):
+            raise BppIccidMismatchError("StoreMetadata ICCID did not match EF.ICCID.")
+        self._validate_installed_profile_owner(profile_image, metadata.get("profile_owner"))
+        effective_iccid = requested_iccid
         if any(profile.iccid == effective_iccid for profile in self.state.profiles):
             raise BppDuplicateIccidError("Profile ICCID already exists on simulated eUICC.")
         aid = session.bpp_profile_aid or self._next_generated_profile_aid()
@@ -4398,6 +4399,32 @@ class SgpLogic:
         rebuild_runtime_filesystem(self.state)
         self._sync_profile_store()
         return profile
+
+    def _validate_installed_profile_owner(self, image: Any, owner: Any) -> None:
+        """Verify the metadata owner against the USIM files, per SGP.22 §5.5.5."""
+        if owner is None:
+            return
+        imsi_node = self._find_profile_image_node(image, ("MF", "ADF.USIM", "EF.IMSI"))
+        ust_node = self._find_profile_image_node(image, ("MF", "ADF.USIM", "EF.UST"))
+        imsi = decode_imsi_ef(imsi_node.data) if imsi_node is not None else ""
+        try:
+            plmn = dec_plmn(bytes(owner["mcc_mnc"]).hex())
+            prefix = plmn["mcc"] + plmn["mnc"]
+        except (KeyError, TypeError, ValueError):
+            raise BppIccidMismatchError("ProfileOwner MCC/MNC is invalid.") from None
+        if not imsi or not imsi.startswith(prefix) or ust_node is None:
+            raise BppIccidMismatchError("ProfileOwner does not match USIM identity files.")
+        ust = bytes(ust_node.data)
+        for key, service in (("gid1", 17), ("gid2", 18)):
+            index, bit = divmod(service - 1, 8)
+            available = index < len(ust) and bool(ust[index] & (1 << bit))
+            expected = owner.get(key)
+            node = self._find_profile_image_node(image, ("MF", "ADF.USIM", f"EF.{key.upper()}"))
+            if expected is None:
+                if available:
+                    raise BppIccidMismatchError("Unspecified ProfileOwner GID service is available.")
+            elif not available or node is None or bytes(node.data) != bytes(expected):
+                raise BppIccidMismatchError("ProfileOwner GID does not match USIM files.")
 
     def _upsert_profile_image_iccid(self, profile_image, iccid: str) -> None:
         iccid_node = self._find_profile_image_node(profile_image, ("MF", "EF.ICCID"))

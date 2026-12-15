@@ -1072,7 +1072,7 @@ def decode_profile_image(
                    or element_types[-1] != "end" or element_types.count("header") != 1
                    or element_types.count("end") != 1):
         raise ValueError("Profile package must start with a header and finish with one end element.")
-    return _finalize_image(image)
+    return _finalize_image(image, synthesize_missing_iccid=not strict)
 
 
 def _get_saip_asn1():
@@ -2774,7 +2774,9 @@ def _materialize_ef_value(
     return bytes(buffer), descriptor
 
 
-def _finalize_image(image: SimProfileImage) -> SimProfileImage | None:
+def _finalize_image(
+    image: SimProfileImage, *, synthesize_missing_iccid: bool = True
+) -> SimProfileImage | None:
     deduped: dict[tuple[str, ...], SimProfileFsNode] = {}
     for node in image.nodes:
         if len(node.path) == 0:
@@ -2806,7 +2808,7 @@ def _finalize_image(image: SimProfileImage) -> SimProfileImage | None:
         except Exception:
             pass
 
-    if len(image.iccid) > 0 and _node_by_path(image, ("MF", "EF.ICCID")) is None:
+    if synthesize_missing_iccid and len(image.iccid) > 0 and _node_by_path(image, ("MF", "EF.ICCID")) is None:
         try:
             encoded_iccid = encode_iccid_ef(image.iccid)
         except ValueError:
