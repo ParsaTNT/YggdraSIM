@@ -3,12 +3,13 @@
 
 from __future__ import annotations
 
+import copy
 import os
 from typing import Any
 
 from yggdrasim_common.inventory_crypto import read_secret_json_file, write_secret_json_file
 
-from SIMCARD.euicc_store import EUICC_MANIFEST_FILENAME
+from SIMCARD.euicc_store import EUICC_MANIFEST_FILENAME, apply_euicc_state_payload
 from SIMCARD.state import SimCardState
 
 INSTALL_TRANSACTION_FILENAME = "install-transaction.json"
@@ -105,6 +106,13 @@ def recover_install_transaction(state: SimCardState) -> bool:
     if not os.path.lexists(journal):
         return False
     record = _read_record(journal)
+    # Validate both snapshots before modifying either live store. The local
+    # import avoids a cycle: profile_store consults the recovery record.
+    from SIMCARD.profile_store import load_profiles_from_store
+
+    load_profiles_from_store(os.path.dirname(profile_states))
+    if record["euicc_state"] is not None:
+        apply_euicc_state_payload(copy.deepcopy(state), record["euicc_state"], apply_identity=False)
     write_secret_json_file(profile_states, record["profile_states"])
     if record["euicc_state"] is None:
         try:
