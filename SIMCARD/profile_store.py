@@ -10,6 +10,7 @@ import shutil
 from typing import Any
 
 from SIMCARD.saip_profile import decode_profile_image
+from SIMCARD.install_transaction import previous_profile_states
 from SIMCARD.state import (
     SimProfileApplicationInstance,
     SimProfileApplicationPackage,
@@ -148,7 +149,9 @@ def _load_committed_profile_states(root_path: str) -> dict[str, str] | None:
         return None
     if not os.path.isfile(path):
         raise ProfileStateStoreError("committed profile-state record is not a file")
-    payload = _read_json_file(path, protect_plaintext_on_read=True)
+    payload = previous_profile_states(root_path)
+    if payload is None:
+        payload = _read_json_file(path, protect_plaintext_on_read=True)
     if (
         not isinstance(payload, dict)
         or type(payload.get("store_version")) is not int

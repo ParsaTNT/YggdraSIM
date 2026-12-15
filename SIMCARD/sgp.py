@@ -28,6 +28,11 @@ from yggdrasim_common.runtime_paths import ensure_seeded_workspace_file, runtime
 from SIMCARD.bsp import BspCryptoError, BspInstance
 from SIMCARD.etsi_fs import next_generated_profile_aid, rebuild_runtime_filesystem
 from SIMCARD.euicc_store import sync_euicc_store
+from SIMCARD.install_transaction import (
+    begin_install_transaction,
+    finish_install_transaction,
+    recover_install_transaction,
+)
 from SIMCARD.profile_store import ensure_profile_state_snapshot, sync_profiles_to_store
 from SIMCARD.saip_profile import decode_profile_image
 from SIMCARD.sgp32_packages import (
@@ -2670,16 +2675,39 @@ class SgpLogic:
                     if (session.bpp_expected_bytes and
                             sum(map(len, session.pending_bpp_segments)) != session.bpp_expected_bytes):
                         raise ValueError("Bound profile package length does not match its header.")
-                    profile = self._create_installed_profile_from_bpp()
                     try:
+                        ensure_profile_state_snapshot(
+                            str(self.state.profile_store_path or ""), self.state.profiles
+                        )
+                        transaction_started = begin_install_transaction(self.state)
+                    except Exception:
+                        raise ProfileInstallationStorageError(
+                            "The installation recovery record could not be stored."
+                        ) from None
+                    previous_profiles = list(self.state.profiles)
+                    previous_notifications = list(self.state.notifications)
+                    previous_sequence = self.state.next_notification_seq
+                    try:
+                        profile = self._create_installed_profile_from_bpp()
                         notification = self._enqueue_notification(operation=self.NOTIF_INSTALL, profile=profile)
-                    except ProfileInstallationResultStorageError:
-                        self.state.profiles.remove(profile)
+                        if transaction_started:
+                            finish_install_transaction(self.state)
+                    except Exception:
+                        rollback_failed = False
                         try:
+                            if transaction_started:
+                                recover_install_transaction(self.state)
+                            self.state.profiles = previous_profiles
+                            self.state.notifications[:] = previous_notifications
+                            self.state.next_notification_seq = previous_sequence
                             rebuild_runtime_filesystem(self.state)
-                            sync_profiles_to_store(str(self.state.profile_store_path or ""), self.state.profiles)
                         except Exception:
+                            rollback_failed = True
+                        if rollback_failed:
                             self.state.profile_state_consistent = False
+                            raise ProfileInstallationStorageError(
+                                "The incomplete installation could not be recovered."
+                            ) from None
                         raise
                     return notification.payload, 0x90, 0x00
                 return b"", 0x90, 0x00

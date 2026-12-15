@@ -22,6 +22,7 @@ from SIMCARD.euicc_store import (
 from SIMCARD.etsi_fs import EtsiFileSystem, build_default_state, rebuild_runtime_filesystem
 from SIMCARD.gp import GpLogic
 from SIMCARD.identity import IdentityLogic
+from SIMCARD.install_transaction import recover_install_transaction
 from SIMCARD.isdr_config import load_isdr_config_into_state
 from SIMCARD.naa import NaaLogic
 from SIMCARD.profile_store import (
@@ -161,6 +162,14 @@ class SimulatedSimCardEngine:
             self.state.profile_store_path = selected_profile_store_override
         else:
             self.state.profile_store_path = default_profile_store_path(self.state.euicc_store_path)
+        try:
+            recover_install_transaction(self.state)
+        except Exception:
+            recovery_failed = True
+        else:
+            recovery_failed = False
+        if recovery_failed:
+            raise RuntimeError("The incomplete installation could not be recovered.")
         self._load_or_seed_euicc_store()
         self._load_or_seed_profile_store()
         selected_quirks_path = str(quirks_path or "").strip() or get_sim_quirks_path()
