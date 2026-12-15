@@ -4044,7 +4044,6 @@ class SgpLogic:
             name.value.dotted_string
             for name in names
             if isinstance(name, crypto_x509.RegisteredID)
-            and name.value.dotted_string == "2.999.10"
         ]
         return identities[0] if len(identities) == 1 else ""
 
