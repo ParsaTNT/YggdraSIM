@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from asn1crypto.core import ObjectIdentifier as DerObjectIdentifier
 from cryptography import x509 as crypto_x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -78,6 +79,10 @@ class BppIccidMismatchError(ValueError):
 
 class BppProfileInterpretationError(ValueError):
     pass
+
+
+class ProfileInstallationResultStorageError(RuntimeError):
+    """An installation result could not be persisted."""
 
 
 class SgpLogic:
@@ -2662,18 +2667,20 @@ class SgpLogic:
                             sum(map(len, session.pending_bpp_segments)) != session.bpp_expected_bytes):
                         raise ValueError("Bound profile package length does not match its header.")
                     profile = self._create_installed_profile_from_bpp()
-                    notification = self._enqueue_notification(operation=self.NOTIF_INSTALL, profile=profile)
-                    return self._profile_installation_result(
-                        success=True,
-                        result_code=command_id,
-                        result_detail=0,
-                        aid=bytes.fromhex(profile.aid),
-                        seq_number=notification.seq_number,
-                        operation=self.NOTIF_INSTALL,
-                        iccid=profile.iccid,
-                        notification_address=notification.address,
-                    ), 0x90, 0x00
+                    try:
+                        notification = self._enqueue_notification(operation=self.NOTIF_INSTALL, profile=profile)
+                    except ProfileInstallationResultStorageError:
+                        self.state.profiles.remove(profile)
+                        try:
+                            rebuild_runtime_filesystem(self.state)
+                            sync_profiles_to_store(str(self.state.profile_store_path or ""), self.state.profiles)
+                        except Exception:
+                            self.state.profile_state_consistent = False
+                        raise
+                    return notification.payload, 0x90, 0x00
                 return b"", 0x90, 0x00
+        except ProfileInstallationResultStorageError:
+            raise
         except BppProfileInterpretationError:
             return self._install_failure(section, 12), 0x90, 0x00
         except BppDuplicateIccidError:
@@ -3491,19 +3498,27 @@ class SgpLogic:
         seq_number = self._extract_notification_seq(payload)
         if seq_number is None:
             return tlv("BF30", b"")
-        before_notifications = len(self.state.notifications)
+        previous_notifications = self.state.notifications
+        previous_results = self.state.euicc_package_results
         self.state.notifications = [
             notification for notification in self.state.notifications if notification.seq_number != seq_number
         ]
-        before_results = len(self.state.euicc_package_results)
         self.state.euicc_package_results = [
             entry for entry in self.state.euicc_package_results if entry.seq_number != seq_number
         ]
         if (
-            len(self.state.notifications) != before_notifications
-            or len(self.state.euicc_package_results) != before_results
+            len(self.state.notifications) != len(previous_notifications)
+            or len(self.state.euicc_package_results) != len(previous_results)
         ):
-            self._sync_euicc_store()
+            store_failed = False
+            try:
+                sync_euicc_store(self.state)
+            except Exception:
+                store_failed = True
+            if store_failed:
+                self.state.notifications = previous_notifications
+                self.state.euicc_package_results = previous_results
+                raise RuntimeError("The notification removal could not be stored.")
         return tlv("BF30", b"")
 
     def _extract_notification_seq(self, payload: bytes) -> int | None:
@@ -3575,6 +3590,16 @@ class SgpLogic:
                 payload=payload,
             )
         )
+        if operation == self.NOTIF_INSTALL:
+            store_failed = False
+            try:
+                sync_euicc_store(self.state)
+            except Exception:
+                store_failed = True
+            if store_failed:
+                self.state.notifications.pop()
+                self.state.next_notification_seq = seq_number
+                raise ProfileInstallationResultStorageError("The profile installation result could not be stored.")
         return self.state.notifications[-1]
 
     def _profile_installation_result(
@@ -3604,10 +3629,17 @@ class SgpLogic:
         else:
             final_result = tlv("A1", tlv("80", encode_der_integer(result_code))
                                + tlv("81", encode_der_integer(result_detail)))
+        smdp_oid = bytes.fromhex("060388370A")
+        if session.smdp_certificate:
+            certificate = crypto_x509.load_der_x509_certificate(session.smdp_certificate)
+            entity = self._certificate_smdp_entity(certificate)
+            if not entity:
+                raise ValueError("Profile binding certificate has no unambiguous SM-DP+ OID.")
+            smdp_oid = DerObjectIdentifier(entity).dump()
         inner = (
             tlv("80", bytes(session.transaction_id))
             + metadata
-            + tlv("06", bytes.fromhex("88370A"))
+            + smdp_oid
             + tlv("A2", final_result)
         )
         signed = tlv("BF27", inner)
@@ -3633,8 +3665,38 @@ class SgpLogic:
                                + tlv("02", encode_der_integer(wire_code))))
 
     def _install_failure(self, command: str, detail: int) -> bytes:
-        result_code = self.BPP_COMMAND_IDS.get(str(command), self.state.sgp_session.install_command_id or 1)
-        response = self._profile_installation_result(success=False, result_code=result_code, result_detail=detail)
+        session = self.state.sgp_session
+        result_code = self.BPP_COMMAND_IDS.get(str(command), session.install_command_id or 1)
+        sequence = self.state.next_notification_seq
+        address = str(session.server_address or "").strip() or self._default_notification_address()
+        iccid = str(session.bpp_store_metadata.get("iccid", "")).strip() or self.state.iccid
+        response = self._profile_installation_result(
+            success=False,
+            result_code=result_code,
+            result_detail=detail,
+            seq_number=sequence,
+            operation=self.NOTIF_INSTALL,
+            iccid=iccid,
+            notification_address=address,
+        )
+        entry = SimNotificationEntry(
+            seq_number=sequence,
+            operation=self.NOTIF_INSTALL,
+            address=address,
+            iccid=iccid,
+            payload=response,
+        )
+        self.state.notifications.append(entry)
+        self.state.next_notification_seq = sequence + 1
+        store_failed = False
+        try:
+            sync_euicc_store(self.state)
+        except Exception:
+            store_failed = True
+        if store_failed:
+            self.state.notifications.remove(entry)
+            self.state.next_notification_seq = sequence
+            raise RuntimeError("The profile installation result could not be stored.")
         self.state.sgp_session = SimSgpSession()
         return response
 

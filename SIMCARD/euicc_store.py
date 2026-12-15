@@ -15,6 +15,7 @@ from SIMCARD.state import (
     SimCardState,
     SimEimEntry,
     SimEuiccPackageResultEntry,
+    SimNotificationEntry,
     SimProfilePolicyAuthorizationRule,
     SimProfilePolicyOperator,
 )
@@ -244,6 +245,17 @@ def _serialize_state(state: SimCardState) -> dict[str, Any]:
                 "payload_hex": bytes(entry.payload or b"").hex().upper(),
             }
             for entry in state.euicc_package_results
+        ],
+        "notifications": [
+            {
+                "seq_number": int(entry.seq_number),
+                "operation": int(entry.operation),
+                "address": str(entry.address),
+                "iccid": str(entry.iccid),
+                "aid": str(entry.aid),
+                "payload_hex": bytes(entry.payload).hex().upper(),
+            }
+            for entry in state.notifications
         ],
         "association_token_counter": int(state.association_token_counter),
         "next_notification_seq": int(state.next_notification_seq),
@@ -506,6 +518,36 @@ def apply_euicc_state_payload(
             )
         state.euicc_package_results = package_results
 
+    if "notifications" in payload:
+        entries = payload["notifications"]
+        if not isinstance(entries, list):
+            raise ValueError("Invalid stored notification list.")
+        notifications: list[SimNotificationEntry] = []
+        seen: set[int] = set()
+        for raw_entry in entries:
+            try:
+                seq_number = int(raw_entry["seq_number"])
+                operation = int(raw_entry["operation"])
+                content = bytes.fromhex(raw_entry["payload_hex"])
+                address = raw_entry["address"]
+                iccid = raw_entry["iccid"]
+                aid = raw_entry["aid"]
+            except (KeyError, TypeError, ValueError):
+                raise ValueError("Invalid stored notification entry.") from None
+            if (
+                seq_number <= 0
+                or seq_number in seen
+                or operation not in (1, 2, 3, 4)
+                or not content
+                or not all(isinstance(item, str) for item in (address, iccid, aid))
+            ):
+                raise ValueError("Invalid stored notification entry.")
+            seen.add(seq_number)
+            notifications.append(
+                SimNotificationEntry(seq_number, operation, address, iccid, aid, content)
+            )
+        state.notifications = notifications
+
     if "association_token_counter" in payload:
         try:
             state.association_token_counter = max(0, int(payload.get("association_token_counter", 0)))
@@ -516,6 +558,10 @@ def apply_euicc_state_payload(
             state.next_notification_seq = max(1, int(payload.get("next_notification_seq", 1)))
         except (TypeError, ValueError):
             pass
+    retained_sequences = [entry.seq_number for entry in state.notifications]
+    retained_sequences.extend(entry.seq_number for entry in state.euicc_package_results)
+    if retained_sequences:
+        state.next_notification_seq = max(state.next_notification_seq, max(retained_sequences) + 1)
 
     immediate_enable = payload.get("immediate_enable")
     if isinstance(immediate_enable, dict):

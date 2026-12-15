@@ -204,7 +204,11 @@ class SimulatedSimCardEngine:
                 return
             self._seed_euicc_store_after_init = True
         except Exception:
-            return
+            load_failed = True
+        else:
+            load_failed = False
+        if load_failed:
+            raise RuntimeError("The eUICC state store could not be loaded.")
 
     def _load_or_seed_profile_store(self) -> None:
         store_path = str(self.state.profile_store_path or "").strip()
