@@ -4353,7 +4353,7 @@ class SgpLogic:
             )
         except ValueError as error:
             raise BppProfileInterpretationError(str(error)) from error
-        if profile_image is None or not profile_image.nodes:
+        if profile_image is None:
             raise ValueError("Profile interpreter produced no filesystem image.")
         iccid_node = self._find_profile_image_node(profile_image, ("MF", "EF.ICCID"))
         if not requested_iccid or iccid_node is None or iccid_node.data != encode_iccid_ef(requested_iccid):
