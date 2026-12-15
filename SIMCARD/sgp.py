@@ -2700,6 +2700,10 @@ class SgpLogic:
                             self.state.profiles = previous_profiles
                             self.state.notifications[:] = previous_notifications
                             self.state.next_notification_seq = previous_sequence
+                            if not transaction_started:
+                                sync_profiles_to_store(
+                                    str(self.state.profile_store_path or ""), previous_profiles
+                                )
                             rebuild_runtime_filesystem(self.state)
                         except Exception:
                             rollback_failed = True
