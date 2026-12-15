@@ -90,6 +90,10 @@ class BppIncorrectInputError(ValueError):
     pass
 
 
+class BppUnsupportedProfileClassError(ValueError):
+    pass
+
+
 class ProfileInstallationStorageError(RuntimeError):
     """An installed profile could not be persisted."""
 
@@ -2729,6 +2733,8 @@ class SgpLogic:
             return self._install_failure(section, 13), 0x90, 0x00
         except BppIncorrectInputError:
             return self._install_failure(section, 1), 0x90, 0x00
+        except BppUnsupportedProfileClassError:
+            return self._install_failure(section, 6), 0x90, 0x00
         except BspCryptoError:
             return self._install_failure(section, 8), 0x90, 0x00
         except ValueError:
@@ -4297,8 +4303,12 @@ class SgpLogic:
                 result["profile_name"] = field_value.decode("utf-8", "ignore")
             elif field_tag == b"\x95":
                 class_map = {0: "test", 1: "provisioning", 2: "operational"}
-                if len(field_value) != 1 or field_value[0] not in class_map:
-                    raise ValueError("StoreMetadataRequest selected an unsupported ProfileClass.")
+                if len(field_value) != 1:
+                    raise ValueError("StoreMetadataRequest has an invalid ProfileClass encoding.")
+                if field_value[0] not in class_map:
+                    raise BppUnsupportedProfileClassError(
+                        "StoreMetadataRequest selected an unsupported ProfileClass."
+                    )
                 result["profile_class"] = class_map[field_value[0]]
             elif field_tag == bytes.fromhex("B6"):
                 notification_address = self._parse_notification_configuration_info(field_value)
