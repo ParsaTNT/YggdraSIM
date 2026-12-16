@@ -292,6 +292,20 @@ class SgpLogic:
             # SGP.22 §5.7.6: an unexpected STORE DATA TLV in an active BPP
             # session is rejected without discarding the session context.
             return b"", 0x6A, 0x88
+        # SGP.22 §5.7.2 distinguishes an unsupported ES10 request from
+        # malformed command data. Check the unknown request's outer envelope.
+        if normalized.startswith(b"\xbf"):
+            try:
+                tag, value, _, end = read_tlv(normalized)
+            except ValueError:
+                return b"", 0x6A, 0x80
+            if (
+                tag[1] != 0x80
+                and (len(tag) > 2 or tag[1] >= 31)
+                and end == len(normalized)
+                and tlv(tag, value) == normalized
+            ):
+                return b"", 0x6A, 0x88
         return b"", 0x6A, 0x80
 
     def _handle_profile_state_change(
@@ -2524,7 +2538,7 @@ class SgpLogic:
         if bf23_info["transaction_id"] != session.transaction_id:
             return self._install_failure("bf23", 3), 0x90, 0x00
         if bf23_info["remote_op_id"] != 1:
-            return self._install_failure("bf23", 7), 0x90, 0x00
+            return self._install_failure("bf23", 5), 0x90, 0x00
         key_type = bytes(bf23_info["control_ref_template"].get("keyType", b""))
         key_len = bytes(bf23_info["control_ref_template"].get("keyLen", b""))
         host_id = bytes(bf23_info["control_ref_template"].get("hostId", b""))
@@ -2665,11 +2679,11 @@ class SgpLogic:
                 session.bpp_replace_session_keys_request = plaintext
                 replacement = self._parse_replace_session_keys_request(plaintext)
                 if len(replacement["ppkEnc"]) != len(session.bpp_bsp.c_algo.s_enc):
-                    raise ValueError(
+                    raise BppIncorrectInputError(
                         "ReplaceSessionKeys encryption key length does not match the active key."
                     )
                 if len(replacement["ppkCmac"]) != len(session.bpp_bsp.m_algo.s_mac):
-                    raise ValueError(
+                    raise BppIncorrectInputError(
                         "ReplaceSessionKeys MAC key length does not match the active key."
                     )
                 session.bpp_bsp = BspInstance(
