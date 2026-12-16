@@ -292,6 +292,20 @@ class SgpLogic:
             # SGP.22 §5.7.6: an unexpected STORE DATA TLV in an active BPP
             # session is rejected without discarding the session context.
             return b"", 0x6A, 0x88
+        # SGP.22 §5.7.2 distinguishes an unsupported ES10 request from
+        # malformed command data. Check the unknown request's outer envelope.
+        if normalized.startswith(b"\xbf"):
+            try:
+                tag, value, _, end = read_tlv(normalized)
+            except ValueError:
+                return b"", 0x6A, 0x80
+            if (
+                tag[1] != 0x80
+                and (len(tag) > 2 or tag[1] >= 31)
+                and end == len(normalized)
+                and tlv(tag, value) == normalized
+            ):
+                return b"", 0x6A, 0x88
         return b"", 0x6A, 0x80
 
     def _handle_profile_state_change(

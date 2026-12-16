@@ -711,6 +711,20 @@ class SimulatedConnectionTests(unittest.TestCase):
         self.assertEqual(parsed["ppkEnc"], ppk_enc)
         self.assertEqual(parsed["ppkCmac"], ppk_cmac)
 
+    def test_unknown_es10_command_requires_a_complete_canonical_envelope(self) -> None:
+        engine = SimulatedSimCardEngine()
+        for encoded, sw2 in (
+            ("BF7E00", 0x88),
+            ("BF7E01", 0x80),
+            ("BF7E8100", 0x80),
+            ("BF7E0000", 0x80),
+            ("BF800100", 0x80),
+            ("BF0100", 0x80),
+        ):
+            with self.subTest(encoded=encoded):
+                result = self._transmit_store_data_to_engine(engine, bytes.fromhex(encoded))
+                self.assertEqual(result, (b"", 0x6A, sw2))
+
     def test_bpp_unsupported_remote_operation_reports_specific_failure(self) -> None:
         engine = SimulatedSimCardEngine()
         session = engine.state.sgp_session
