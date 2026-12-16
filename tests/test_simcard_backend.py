@@ -545,6 +545,7 @@ def build_signed_bpp_segments(
     impi: str = "user@example.test",
     upp_payload: bytes | None = None,
     a3_plaintext_chunk_size: int | None = None,
+    remote_operation: bytes = b"\x01",
 ) -> dict[str, bytes | list[bytes]]:
     host_id = b"SIMHOST01"
     smdp_ot_private = ec.generate_private_key(ec.SECP256R1())
@@ -553,7 +554,7 @@ def build_signed_bpp_segments(
         serialization.PublicFormat.UncompressedPoint,
     )
 
-    remote_op_id_raw = wrap_tlv(b"\x82", b"\x01")
+    remote_op_id_raw = wrap_tlv(b"\x82", remote_operation)
     transaction_id_raw = wrap_tlv(b"\x80", transaction_id)
     control_ref_inner = wrap_tlv(b"\x80", b"\x88") + wrap_tlv(b"\x81", b"\x10") + wrap_tlv(b"\x84", host_id)
     control_ref_raw = wrap_tlv(b"\xA6", control_ref_inner)
@@ -710,6 +711,33 @@ class SimulatedConnectionTests(unittest.TestCase):
         self.assertEqual(parsed["ppkEnc"], ppk_enc)
         self.assertEqual(parsed["ppkCmac"], ppk_cmac)
 
+    def test_bpp_unsupported_remote_operation_reports_specific_failure(self) -> None:
+        engine = SimulatedSimCardEngine()
+        session = engine.state.sgp_session
+        session.prepare_download_done = True
+        session.transaction_id = bytes(range(16))
+        session.smdp_certificate, signing_key = build_self_signed_cert_and_key(
+            "Bootstrap DPpb", smdp_oid="2.999.10"
+        )
+        session.euicc_ot_private_key = ec.generate_private_key(ec.SECP256R1())
+        session.euicc_otpk = session.euicc_ot_private_key.public_key().public_bytes(
+            serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint
+        )
+        segments = build_signed_bpp_segments(
+            transaction_id=session.transaction_id,
+            euicc_otpk_raw=wrap_tlv("5F49", session.euicc_otpk),
+            eid_hex=engine.state.eid,
+            cert_private_key=signing_key,
+            iccid="89881111111111111191",
+            provider_name="Test provider",
+            profile_name="Test profile",
+            remote_operation=b"\x02",
+        )
+        response, sw1, sw2 = self._transmit_store_data_to_engine(engine, segments["bootstrap"])
+        self.assertEqual((sw1, sw2), (0x90, 0x00))
+        self.assertEqual(parse_profile_install_result(response), (0, 5))
+        self.assertIsNot(engine.state.sgp_session, session)
+
     def test_sgp_replace_session_keys_rejects_encryption_key_with_wrong_length(self) -> None:
         old_keys = (bytes(range(16)), bytes(range(16, 32)), bytes(range(32, 48)))
         invalid_replacements = {
@@ -721,6 +749,9 @@ class SimulatedConnectionTests(unittest.TestCase):
                 engine = SimulatedSimCardEngine()
                 session = engine.state.sgp_session
                 session.prepare_download_done = True
+                session.smdp_certificate, _ = build_self_signed_cert_and_key(
+                    "Replacement DPpb", smdp_oid="2.999.10"
+                )
                 session.bpp_bsp = BspInstance(*old_keys)
                 replacement = wrap_tlv(
                     "BF26",
@@ -735,6 +766,7 @@ class SimulatedConnectionTests(unittest.TestCase):
 
                 self.assertEqual((sw1, sw2), (0x90, 0x00))
                 self.assertTrue(response.startswith(bytes.fromhex("bf37")))
+                self.assertEqual(parse_profile_install_result(response), (4, 1))
                 self.assertIsNot(engine.state.sgp_session, session)
 
     def test_bpp_configure_isdp_validates_proprietary_data_and_reserves_aid(self) -> None:

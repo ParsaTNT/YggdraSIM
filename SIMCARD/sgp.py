@@ -2524,7 +2524,7 @@ class SgpLogic:
         if bf23_info["transaction_id"] != session.transaction_id:
             return self._install_failure("bf23", 3), 0x90, 0x00
         if bf23_info["remote_op_id"] != 1:
-            return self._install_failure("bf23", 7), 0x90, 0x00
+            return self._install_failure("bf23", 5), 0x90, 0x00
         key_type = bytes(bf23_info["control_ref_template"].get("keyType", b""))
         key_len = bytes(bf23_info["control_ref_template"].get("keyLen", b""))
         host_id = bytes(bf23_info["control_ref_template"].get("hostId", b""))
@@ -2665,11 +2665,11 @@ class SgpLogic:
                 session.bpp_replace_session_keys_request = plaintext
                 replacement = self._parse_replace_session_keys_request(plaintext)
                 if len(replacement["ppkEnc"]) != len(session.bpp_bsp.c_algo.s_enc):
-                    raise ValueError(
+                    raise BppIncorrectInputError(
                         "ReplaceSessionKeys encryption key length does not match the active key."
                     )
                 if len(replacement["ppkCmac"]) != len(session.bpp_bsp.m_algo.s_mac):
-                    raise ValueError(
+                    raise BppIncorrectInputError(
                         "ReplaceSessionKeys MAC key length does not match the active key."
                     )
                 session.bpp_bsp = BspInstance(
