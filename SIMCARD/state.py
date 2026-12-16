@@ -467,6 +467,7 @@ class SimSgpSession:
     euicc_signature2: bytes = b""
     euicc_otpk: bytes = b""
     euicc_ot_private_key: Any = None
+    euicc_otpk_smdp_entity: str = ""
     smdp_certificate: bytes = b""
     session_open: bool = False
     prepare_download_done: bool = False
@@ -476,6 +477,7 @@ class SimSgpSession:
     bpp_section: str = ""
     bpp_section_remaining: int = -1
     bpp_configure_isdp_request: bytes = b""
+    bpp_profile_aid: str = ""
     bpp_store_metadata_request: bytes = b""
     bpp_store_metadata: dict[str, Any] = field(default_factory=dict)
     bpp_replace_session_keys_request: bytes = b""
@@ -529,6 +531,7 @@ class SimEuiccInfoConfig:
     ext_card_resources: SimEuiccExtCardResources = field(default_factory=SimEuiccExtCardResources)
     iot_specific_info: SimIotSpecificInfo = field(default_factory=SimIotSpecificInfo)
     additional_pp_versions: list[bytes] = field(default_factory=lambda: [bytes.fromhex("030301")])
+    euicc_minimum_security_level: bytes | None = None
 
 
 @dataclass

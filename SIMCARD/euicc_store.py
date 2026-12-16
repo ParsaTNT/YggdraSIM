@@ -15,6 +15,7 @@ from SIMCARD.state import (
     SimCardState,
     SimEimEntry,
     SimEuiccPackageResultEntry,
+    SimNotificationEntry,
     SimProfilePolicyAuthorizationRule,
     SimProfilePolicyOperator,
 )
@@ -192,6 +193,11 @@ def _serialize_state(state: SimCardState) -> dict[str, Any]:
             "additional_pp_versions_hex": [
                 bytes(item).hex().upper() for item in state.euicc_info.additional_pp_versions
             ],
+            "euicc_minimum_security_level_hex": (
+                bytes(state.euicc_info.euicc_minimum_security_level).hex().upper()
+                if state.euicc_info.euicc_minimum_security_level is not None
+                else None
+            ),
         },
         "configured_data": {
             "root_smds_address": str(state.configured_data.root_smds_address),
@@ -239,6 +245,17 @@ def _serialize_state(state: SimCardState) -> dict[str, Any]:
                 "payload_hex": bytes(entry.payload or b"").hex().upper(),
             }
             for entry in state.euicc_package_results
+        ],
+        "notifications": [
+            {
+                "seq_number": int(entry.seq_number),
+                "operation": int(entry.operation),
+                "address": str(entry.address),
+                "iccid": str(entry.iccid),
+                "aid": str(entry.aid),
+                "payload_hex": bytes(entry.payload).hex().upper(),
+            }
+            for entry in state.notifications
         ],
         "association_token_counter": int(state.association_token_counter),
         "next_notification_seq": int(state.next_notification_seq),
@@ -336,6 +353,11 @@ def apply_euicc_state_payload(
             state.euicc_info.uicc_capability_bits = [int(item) for item in euicc_info.get("uicc_capability_bits", [])]
         if "rsp_capability_bits" in euicc_info:
             state.euicc_info.rsp_capability_bits = [int(item) for item in euicc_info.get("rsp_capability_bits", [])]
+        if "euicc_minimum_security_level_hex" in euicc_info:
+            encoded_msl = euicc_info.get("euicc_minimum_security_level_hex")
+            state.euicc_info.euicc_minimum_security_level = (
+                _hex_bytes(encoded_msl, fallback=b"") if encoded_msl else None
+            )
         if "euicc_category" in euicc_info:
             state.euicc_info.euicc_category = int(euicc_info.get("euicc_category", state.euicc_info.euicc_category))
         if "forbidden_profile_policy_bits" in euicc_info:
@@ -496,6 +518,36 @@ def apply_euicc_state_payload(
             )
         state.euicc_package_results = package_results
 
+    if "notifications" in payload:
+        entries = payload["notifications"]
+        if not isinstance(entries, list):
+            raise ValueError("Invalid stored notification list.")
+        notifications: list[SimNotificationEntry] = []
+        seen: set[int] = set()
+        for raw_entry in entries:
+            try:
+                seq_number = int(raw_entry["seq_number"])
+                operation = int(raw_entry["operation"])
+                content = bytes.fromhex(raw_entry["payload_hex"])
+                address = raw_entry["address"]
+                iccid = raw_entry["iccid"]
+                aid = raw_entry["aid"]
+            except (KeyError, TypeError, ValueError):
+                raise ValueError("Invalid stored notification entry.") from None
+            if (
+                seq_number <= 0
+                or seq_number in seen
+                or operation not in (1, 2, 3, 4)
+                or not content
+                or not all(isinstance(item, str) for item in (address, iccid, aid))
+            ):
+                raise ValueError("Invalid stored notification entry.")
+            seen.add(seq_number)
+            notifications.append(
+                SimNotificationEntry(seq_number, operation, address, iccid, aid, content)
+            )
+        state.notifications = notifications
+
     if "association_token_counter" in payload:
         try:
             state.association_token_counter = max(0, int(payload.get("association_token_counter", 0)))
@@ -506,6 +558,12 @@ def apply_euicc_state_payload(
             state.next_notification_seq = max(1, int(payload.get("next_notification_seq", 1)))
         except (TypeError, ValueError):
             pass
+    retained_sequences = [entry.seq_number for entry in state.notifications]
+    retained_sequences.extend(entry.seq_number for entry in state.euicc_package_results)
+    if len(retained_sequences) != len(set(retained_sequences)):
+        raise ValueError("Duplicate retained notification sequence.")
+    if retained_sequences:
+        state.next_notification_seq = max(state.next_notification_seq, max(retained_sequences) + 1)
 
     immediate_enable = payload.get("immediate_enable")
     if isinstance(immediate_enable, dict):

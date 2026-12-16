@@ -13,12 +13,14 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from asn1crypto.core import ObjectIdentifier as DerObjectIdentifier
 from cryptography import x509 as crypto_x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric import utils as asym_utils
 from cryptography.x509.oid import ExtensionOID, NameOID
 from pySim.esim import rsp
+from pySim.utils import dec_plmn
 from yggdrasim_common.card_backend import get_sim_eim_identity_path
 from yggdrasim_common.inventory_crypto import read_secret_file_bytes
 from yggdrasim_common.runtime_paths import ensure_seeded_workspace_file, runtime_root
@@ -26,6 +28,11 @@ from yggdrasim_common.runtime_paths import ensure_seeded_workspace_file, runtime
 from SIMCARD.bsp import BspCryptoError, BspInstance
 from SIMCARD.etsi_fs import next_generated_profile_aid, rebuild_runtime_filesystem
 from SIMCARD.euicc_store import sync_euicc_store
+from SIMCARD.install_transaction import (
+    begin_install_transaction,
+    finish_install_transaction,
+    recover_install_transaction,
+)
 from SIMCARD.profile_store import ensure_profile_state_snapshot, sync_profiles_to_store
 from SIMCARD.saip_profile import decode_profile_image
 from SIMCARD.sgp32_packages import (
@@ -47,6 +54,7 @@ from SIMCARD.state import (
 )
 from SIMCARD.utils import (
     decode_bcd_digits,
+    decode_imsi_ef,
     encode_iccid_ef,
     encode_length,
     find_first_tlv,
@@ -76,6 +84,26 @@ class BppIccidMismatchError(ValueError):
 
 class BppProfileInterpretationError(ValueError):
     pass
+
+
+class BppIncorrectInputError(ValueError):
+    pass
+
+
+class BppUnsupportedProfileClassError(ValueError):
+    pass
+
+
+class BppPolicyNotAllowedError(ValueError):
+    pass
+
+
+class ProfileInstallationStorageError(RuntimeError):
+    """An installed profile could not be persisted."""
+
+
+class ProfileInstallationResultStorageError(ProfileInstallationStorageError):
+    """An installation result could not be persisted."""
 
 
 class SgpLogic:
@@ -160,6 +188,10 @@ class SgpLogic:
         if normalized == bytes.fromhex("BF2000"):
             return self._build_euicc_info1_response(), 0x90, 0x00
         if normalized == bytes.fromhex("BF2200"):
+            try:
+                self._validate_euicc_info2_configuration()
+            except ValueError:
+                return b"", 0x6A, 0x80
             return self._build_euicc_info2_response(), 0x90, 0x00
         if normalized.startswith(bytes.fromhex("BF2D")):
             return self._handle_get_profiles_info(normalized)
@@ -1825,30 +1857,25 @@ class SgpLogic:
         self._ensure_metadata_defaults()
         info = self.state.euicc_info
         pkids = self._configured_ci_pkids()
-        ext_card_resources = tlv("81", self._encode_uint(self._dynamic_installed_apps_count()))
+        ext_card_resources = tlv("81", self._encode_uint(0))
         ext_card_resources += tlv("82", self._encode_uint(self._dynamic_free_nvm()))
         ext_card_resources += tlv("83", self._encode_uint(self._dynamic_free_ram()))
-
-        iot_specific_info = b"".join(
-            tlv("04", bytes(version))
-            for version in info.iot_specific_info.iot_versions
-            if len(bytes(version)) > 0
-        )
-        if len(iot_specific_info) > 0:
-            iot_specific_info = tlv("A0", iot_specific_info)
-        if info.iot_specific_info.ecall_supported:
-            iot_specific_info += tlv("81", b"")
-        if info.iot_specific_info.fallback_supported:
-            iot_specific_info += tlv("82", b"")
 
         value = tlv("81", bytes(info.profile_version))
         value += tlv("82", bytes(info.svn))
         value += tlv("83", bytes(info.firmware_version))
         value += tlv("84", ext_card_resources)
         value += tlv("85", self._encode_named_bit_string(info.uicc_capability_bits))
-        value += tlv("86", bytes(info.ts102241_version))
-        value += tlv("87", bytes(info.globalplatform_version))
-        value += tlv("88", self._encode_named_bit_string(info.rsp_capability_bits))
+        if info.ts102241_version:
+            value += tlv("86", bytes(info.ts102241_version))
+        if info.globalplatform_version and bytes(info.globalplatform_version) != bytes.fromhex(
+            "020300"
+        ):
+            value += tlv("87", bytes(info.globalplatform_version))
+        rsp_capabilities = set(info.rsp_capability_bits)
+        if self._dynamic_free_nvm() == 0:
+            rsp_capabilities.discard(0)
+        value += tlv("88", self._encode_named_bit_string(sorted(rsp_capabilities)))
         value += tlv("A9", b"".join(tlv("04", pkid) for pkid in pkids))
         value += tlv("AA", b"".join(tlv("04", pkid) for pkid in pkids))
         value += tlv("8B", bytes([int(info.euicc_category) & 0xFF]))
@@ -1857,9 +1884,17 @@ class SgpLogic:
         value += tlv("0C", str(info.sas_accreditation_number).encode("utf-8"))
         if len(info.additional_pp_versions) > 0:
             value += tlv("AF", b"".join(tlv("04", bytes(version)) for version in info.additional_pp_versions))
-        value += tlv("90", bytes([int(info.ipa_mode) & 0xFF]))
-        value += tlv("B4", iot_specific_info)
+        if 27 in info.rsp_capability_bits:
+            value += tlv("95", bytes(info.euicc_minimum_security_level or b""))
         return tlv("BF22", value)
+
+    def _validate_euicc_info2_configuration(self) -> None:
+        """Reject inconsistent SGP.22 v2.7 MSL capability data before encoding."""
+        info = self.state.euicc_info
+        msl_enabled = 27 in info.rsp_capability_bits
+        msl_value = bytes(info.euicc_minimum_security_level or b"")
+        if msl_enabled != (len(msl_value) == 1):
+            raise ValueError("MSL capability and minimum security level data must be configured together")
 
     def _build_configured_data_response(self) -> bytes:
         self._ensure_metadata_defaults()
@@ -2050,19 +2085,6 @@ class SgpLogic:
             if str(profile.state).strip().lower() == "enabled":
                 return profile
         return None
-
-    def _dynamic_installed_apps_count(self) -> int:
-        base_count = max(0, int(self.state.euicc_info.ext_card_resources.system_apps_count))
-        total = base_count + len(self.state.profiles)
-        active_profile = self._active_profile()
-        if active_profile is None or active_profile.profile_image is None:
-            return total
-        paths = {tuple(node.path) for node in active_profile.profile_image.nodes}
-        if ("MF", "ADF.USIM") in paths:
-            total += 1
-        if ("MF", "ADF.ISIM") in paths:
-            total += 1
-        return total
 
     def _dynamic_profile_storage_bytes(self) -> int:
         total = 0
@@ -2438,12 +2460,37 @@ class SgpLogic:
         if validation_error is not None:
             return self._prepare_download_error(validation_error), 0x90, 0x00
 
-        euicc_ot_private_key = ec.generate_private_key(ec.SECP256R1())
-        euicc_otpk = euicc_ot_private_key.public_key().public_bytes(
-            serialization.Encoding.X962,
-            serialization.PublicFormat.UncompressedPoint,
+        pb_certificate = crypto_x509.load_der_x509_certificate(
+            bytes(parsed["smdp_certificate_der"])
         )
+        smdp_entity = self._certificate_smdp_entity(pb_certificate)
+        requested_otpk = bytes(parsed["bpp_euicc_otpk"])
+        stored_private_key = session.euicc_ot_private_key
+        stored_otpk = bytes(session.euicc_otpk or b"")
+        stored_public_key = b""
+        if isinstance(stored_private_key, ec.EllipticCurvePrivateKey):
+            stored_public_key = stored_private_key.public_key().public_bytes(
+                serialization.Encoding.X962,
+                serialization.PublicFormat.UncompressedPoint,
+            )
+        if (
+            len(requested_otpk) == 65
+            and requested_otpk == stored_otpk == stored_public_key
+            and isinstance(stored_private_key, ec.EllipticCurvePrivateKey)
+            and stored_private_key.curve.name in ("secp256r1", "prime256v1")
+            and session.euicc_otpk_smdp_entity == smdp_entity
+        ):
+            euicc_ot_private_key = stored_private_key
+            euicc_otpk = stored_otpk
+        else:
+            euicc_ot_private_key = ec.generate_private_key(ec.SECP256R1())
+            euicc_otpk = euicc_ot_private_key.public_key().public_bytes(
+                serialization.Encoding.X962,
+                serialization.PublicFormat.UncompressedPoint,
+            )
         euicc_signed2_inner = tlv("80", session.transaction_id) + tlv("5F49", euicc_otpk)
+        if parsed["hash_cc"]:
+            euicc_signed2_inner += tlv(b"\x04", bytes(parsed["hash_cc"]))
         euicc_signed2 = tlv("30", euicc_signed2_inner)
         euicc_signature2 = self._raw_ecdsa_signature(
             self._euicc_private_key,
@@ -2458,6 +2505,7 @@ class SgpLogic:
         session.euicc_signature2 = euicc_signature2
         session.euicc_otpk = euicc_otpk
         session.euicc_ot_private_key = euicc_ot_private_key
+        session.euicc_otpk_smdp_entity = smdp_entity
         session.smdp_certificate = bytes(parsed["smdp_certificate_der"])
         return response, 0x90, 0x00
 
@@ -2598,19 +2646,32 @@ class SgpLogic:
             if section == "a0":
                 plaintext = session.bpp_bsp.demac_and_decrypt(members)
                 self._validate_configure_isdp_request(plaintext)
+                if len(session.bpp_profile_aid) == 0:
+                    session.bpp_profile_aid = self._next_generated_profile_aid()
                 session.bpp_configure_isdp_request = plaintext
                 self._consume_bpp_section_bytes(members)
                 return b"", 0x90, 0x00
             if section == "a1":
                 plaintext = session.bpp_bsp.demac_only(members)
                 session.bpp_store_metadata_request = plaintext
-                session.bpp_store_metadata = self._parse_store_metadata_request(plaintext)
+                metadata = self._parse_store_metadata_request(plaintext)
+                if any(profile.iccid == metadata["iccid"] for profile in self.state.profiles):
+                    raise BppDuplicateIccidError("Profile ICCID already exists on simulated eUICC.")
+                session.bpp_store_metadata = metadata
                 self._consume_bpp_section_bytes(members)
                 return b"", 0x90, 0x00
             if section == "a2":
                 plaintext = session.bpp_bsp.demac_and_decrypt(members)
                 session.bpp_replace_session_keys_request = plaintext
                 replacement = self._parse_replace_session_keys_request(plaintext)
+                if len(replacement["ppkEnc"]) != len(session.bpp_bsp.c_algo.s_enc):
+                    raise ValueError(
+                        "ReplaceSessionKeys encryption key length does not match the active key."
+                    )
+                if len(replacement["ppkCmac"]) != len(session.bpp_bsp.m_algo.s_mac):
+                    raise ValueError(
+                        "ReplaceSessionKeys MAC key length does not match the active key."
+                    )
                 session.bpp_bsp = BspInstance(
                     replacement["ppkEnc"],
                     replacement["ppkCmac"],
@@ -2626,25 +2687,60 @@ class SgpLogic:
                     if (session.bpp_expected_bytes and
                             sum(map(len, session.pending_bpp_segments)) != session.bpp_expected_bytes):
                         raise ValueError("Bound profile package length does not match its header.")
-                    profile = self._create_installed_profile_from_bpp()
-                    notification = self._enqueue_notification(operation=self.NOTIF_INSTALL, profile=profile)
-                    return self._profile_installation_result(
-                        success=True,
-                        result_code=command_id,
-                        result_detail=0,
-                        aid=bytes.fromhex(profile.aid),
-                        seq_number=notification.seq_number,
-                        operation=self.NOTIF_INSTALL,
-                        iccid=profile.iccid,
-                        notification_address=notification.address,
-                    ), 0x90, 0x00
+                    try:
+                        ensure_profile_state_snapshot(
+                            str(self.state.profile_store_path or ""), self.state.profiles
+                        )
+                        transaction_started = begin_install_transaction(self.state)
+                    except Exception:
+                        raise ProfileInstallationStorageError(
+                            "The installation recovery record could not be stored."
+                        ) from None
+                    previous_profiles = list(self.state.profiles)
+                    previous_notifications = list(self.state.notifications)
+                    previous_sequence = self.state.next_notification_seq
+                    try:
+                        profile = self._create_installed_profile_from_bpp()
+                        notification = self._enqueue_notification(operation=self.NOTIF_INSTALL, profile=profile)
+                        if transaction_started:
+                            finish_install_transaction(self.state)
+                    except Exception:
+                        rollback_failed = False
+                        try:
+                            if transaction_started:
+                                recover_install_transaction(self.state)
+                            self.state.profiles = previous_profiles
+                            self.state.notifications[:] = previous_notifications
+                            self.state.next_notification_seq = previous_sequence
+                            if not transaction_started:
+                                sync_profiles_to_store(
+                                    str(self.state.profile_store_path or ""), previous_profiles
+                                )
+                            rebuild_runtime_filesystem(self.state)
+                        except Exception:
+                            rollback_failed = True
+                        if rollback_failed:
+                            self.state.profile_state_consistent = False
+                            raise ProfileInstallationStorageError(
+                                "The incomplete installation could not be recovered."
+                            ) from None
+                        raise
+                    return notification.payload, 0x90, 0x00
                 return b"", 0x90, 0x00
+        except ProfileInstallationStorageError:
+            raise
         except BppProfileInterpretationError:
             return self._install_failure(section, 12), 0x90, 0x00
         except BppDuplicateIccidError:
             return self._install_failure(section, 9), 0x90, 0x00
         except BppIccidMismatchError:
             return self._install_failure(section, 13), 0x90, 0x00
+        except BppIncorrectInputError:
+            return self._install_failure(section, 1), 0x90, 0x00
+        except BppUnsupportedProfileClassError:
+            return self._install_failure(section, 6), 0x90, 0x00
+        except BppPolicyNotAllowedError:
+            return self._install_failure(section, 15), 0x90, 0x00
         except BspCryptoError:
             return self._install_failure(section, 8), 0x90, 0x00
         except ValueError:
@@ -3456,19 +3552,27 @@ class SgpLogic:
         seq_number = self._extract_notification_seq(payload)
         if seq_number is None:
             return tlv("BF30", b"")
-        before_notifications = len(self.state.notifications)
+        previous_notifications = self.state.notifications
+        previous_results = self.state.euicc_package_results
         self.state.notifications = [
             notification for notification in self.state.notifications if notification.seq_number != seq_number
         ]
-        before_results = len(self.state.euicc_package_results)
         self.state.euicc_package_results = [
             entry for entry in self.state.euicc_package_results if entry.seq_number != seq_number
         ]
         if (
-            len(self.state.notifications) != before_notifications
-            or len(self.state.euicc_package_results) != before_results
+            len(self.state.notifications) != len(previous_notifications)
+            or len(self.state.euicc_package_results) != len(previous_results)
         ):
-            self._sync_euicc_store()
+            store_failed = False
+            try:
+                sync_euicc_store(self.state)
+            except Exception:
+                store_failed = True
+            if store_failed:
+                self.state.notifications = previous_notifications
+                self.state.euicc_package_results = previous_results
+                raise RuntimeError("The notification removal could not be stored.")
         return tlv("BF30", b"")
 
     def _extract_notification_seq(self, payload: bytes) -> int | None:
@@ -3512,17 +3616,21 @@ class SgpLogic:
         notification_address = (
             str(profile.notification_address or "").strip() or self._default_notification_address()
         )
-        payload = self._profile_installation_result(
-            success=True,
-            result_code=0,
-            result_detail=0,
-            aid=bytes.fromhex(profile.aid),
-            seq_number=seq_number,
-            operation=operation,
-            iccid=profile.iccid,
-            notification_address=notification_address,
-        )
-        if operation != self.NOTIF_INSTALL:
+        if operation == self.NOTIF_INSTALL:
+            notification_address = (
+                str(self.state.sgp_session.server_address or "").strip() or notification_address
+            )
+            payload = self._profile_installation_result(
+                success=True,
+                result_code=0,
+                result_detail=0,
+                aid=bytes.fromhex(profile.aid),
+                seq_number=seq_number,
+                operation=operation,
+                iccid=profile.iccid,
+                notification_address=notification_address,
+            )
+        else:
             metadata = self._notification_metadata_tlv(
                 seq_number=seq_number, operation=operation, iccid=profile.iccid,
                 notification_address=notification_address,
@@ -3540,6 +3648,16 @@ class SgpLogic:
                 payload=payload,
             )
         )
+        if operation == self.NOTIF_INSTALL:
+            store_failed = False
+            try:
+                sync_euicc_store(self.state)
+            except Exception:
+                store_failed = True
+            if store_failed:
+                self.state.notifications.pop()
+                self.state.next_notification_seq = seq_number
+                raise ProfileInstallationResultStorageError("The profile installation result could not be stored.")
         return self.state.notifications[-1]
 
     def _profile_installation_result(
@@ -3569,10 +3687,19 @@ class SgpLogic:
         else:
             final_result = tlv("A1", tlv("80", encode_der_integer(result_code))
                                + tlv("81", encode_der_integer(result_detail)))
+        smdp_oid = bytes.fromhex("060388370A")
+        if session.prepare_download_done and not session.smdp_certificate:
+            raise ValueError("The prepared session has no profile binding certificate.")
+        if session.smdp_certificate:
+            certificate = crypto_x509.load_der_x509_certificate(session.smdp_certificate)
+            entity = self._certificate_smdp_entity(certificate)
+            if not entity:
+                raise ValueError("Profile binding certificate has no unambiguous SM-DP+ OID.")
+            smdp_oid = DerObjectIdentifier(entity).dump()
         inner = (
             tlv("80", bytes(session.transaction_id))
             + metadata
-            + tlv("06", bytes.fromhex("88370A"))
+            + smdp_oid
             + tlv("A2", final_result)
         )
         signed = tlv("BF27", inner)
@@ -3598,8 +3725,38 @@ class SgpLogic:
                                + tlv("02", encode_der_integer(wire_code))))
 
     def _install_failure(self, command: str, detail: int) -> bytes:
-        result_code = self.BPP_COMMAND_IDS.get(str(command), self.state.sgp_session.install_command_id or 1)
-        response = self._profile_installation_result(success=False, result_code=result_code, result_detail=detail)
+        session = self.state.sgp_session
+        result_code = self.BPP_COMMAND_IDS.get(str(command), session.install_command_id or 1)
+        sequence = self.state.next_notification_seq
+        address = str(session.server_address or "").strip() or self._default_notification_address()
+        iccid = str(session.bpp_store_metadata.get("iccid", "")).strip() or self.state.iccid
+        response = self._profile_installation_result(
+            success=False,
+            result_code=result_code,
+            result_detail=detail,
+            seq_number=sequence,
+            operation=self.NOTIF_INSTALL,
+            iccid=iccid,
+            notification_address=address,
+        )
+        entry = SimNotificationEntry(
+            seq_number=sequence,
+            operation=self.NOTIF_INSTALL,
+            address=address,
+            iccid=iccid,
+            payload=response,
+        )
+        self.state.notifications.append(entry)
+        self.state.next_notification_seq = sequence + 1
+        store_failed = False
+        try:
+            sync_euicc_store(self.state)
+        except Exception:
+            store_failed = True
+        if store_failed:
+            self.state.notifications.remove(entry)
+            self.state.next_notification_seq = sequence
+            raise RuntimeError("The profile installation result could not be stored.")
         self.state.sgp_session = SimSgpSession()
         return response
 
@@ -3725,6 +3882,10 @@ class SgpLogic:
             return 0x02
         if not self._consumer_certificate_trusted(certificate):
             return 0x02
+        if self._strict_rsp_certificate_validation() and not self._rsp_certificate_valid(
+            certificate, "2.23.146.1.2.1.4"
+        ):
+            return 0x02
 
         root_ci_id = bytes(parsed.get("root_ci_id", b""))
         configured_ci_pkids = self._configured_ci_pkids()
@@ -3783,38 +3944,81 @@ class SgpLogic:
 
     def _parse_prepare_download_request(self, payload: bytes) -> dict[str, bytes] | None:
         try:
-            root_tag, root_value, _, _ = read_tlv(payload, 0)
-            if root_tag != bytes.fromhex("BF21"):
+            root_tag, root_value, _, root_end = read_tlv(payload, 0)
+            if root_tag != bytes.fromhex("BF21") or root_end != len(payload):
                 return None
             transaction_id = b""
             smdp_signed2_raw = b""
             smdp_signature = b""
+            cc_required: bool | None = None
+            bpp_euicc_otpk = b""
+            hash_cc = b""
             smdp_certificate_der = b""
-            sequence_count = 0
+            request_phase = 0
             offset = 0
             while offset < len(root_value):
                 field_tag, field_value, field_raw, next_offset = read_tlv(root_value, offset)
                 if field_tag == b"\x30":
-                    sequence_count += 1
-                    if sequence_count == 1:
+                    if request_phase == 0:
                         smdp_signed2_raw = field_raw
+                        signed2_phase = 0
                         inner_offset = 0
                         while inner_offset < len(field_value):
                             inner_tag, inner_value, _, inner_next = read_tlv(field_value, inner_offset)
                             if inner_tag == b"\x80":
+                                if signed2_phase != 0 or not 1 <= len(inner_value) <= 16:
+                                    return None
                                 transaction_id = inner_value
+                                signed2_phase = 1
+                            elif inner_tag == b"\x01":
+                                if signed2_phase != 1 or inner_value not in (b"\x00", b"\xff"):
+                                    return None
+                                cc_required = inner_value == b"\xff"
+                                signed2_phase = 2
+                            elif inner_tag == bytes.fromhex("5F49"):
+                                if signed2_phase != 2 or len(inner_value) != 65:
+                                    return None
+                                bpp_euicc_otpk = inner_value
+                                signed2_phase = 3
+                            else:
+                                return None
                             inner_offset = inner_next
-                    elif sequence_count == 2 and len(smdp_certificate_der) == 0:
+                        if signed2_phase < 2:
+                            return None
+                        request_phase = 1
+                    elif request_phase in (2, 3):
                         smdp_certificate_der = field_raw
+                        request_phase = 4
+                    else:
+                        return None
                 elif field_tag == bytes.fromhex("5F37"):
+                    if request_phase != 1 or smdp_signature:
+                        return None
                     smdp_signature = field_value
+                    request_phase = 2
+                elif field_tag == b"\x04":
+                    if request_phase != 2 or hash_cc or len(field_value) != 32:
+                        return None
+                    hash_cc = field_value
+                    request_phase = 3
+                else:
+                    return None
                 offset = next_offset
-            if len(transaction_id) == 0:
+            if (
+                not transaction_id
+                or cc_required is None
+                or not smdp_signature
+                or not smdp_certificate_der
+                or request_phase != 4
+                or (cc_required and not hash_cc)
+            ):
                 return None
             return {
                 "transaction_id": transaction_id,
                 "smdp_signed2_raw": smdp_signed2_raw,
                 "smdp_signature": smdp_signature,
+                "bpp_euicc_otpk": bpp_euicc_otpk,
+                "hash_cc": hash_cc,
                 "smdp_certificate_der": smdp_certificate_der,
             }
         except Exception:
@@ -3846,6 +4050,10 @@ class SgpLogic:
         if self._certificate_is_revoked(certificate):
             return 0x01
         if not self._consumer_certificate_trusted(certificate):
+            return 0x01
+        if self._strict_rsp_certificate_validation() and not self._rsp_certificate_valid(
+            certificate, "2.23.146.1.2.1.5"
+        ):
             return 0x01
         if self._prepare_download_certificate_continuation_valid(certificate_der, certificate, session) is False:
             return 0x01
@@ -3882,6 +4090,10 @@ class SgpLogic:
             previous_certificate = crypto_x509.load_der_x509_certificate(previous_der)
         except Exception:
             return False
+        if self._strict_rsp_certificate_validation():
+            current_identity = self._certificate_smdp_entity(certificate)
+            previous_identity = self._certificate_smdp_entity(previous_certificate)
+            return bool(current_identity) and current_identity == previous_identity
         current_aki = self._certificate_authority_key_identifier(certificate)
         previous_aki = self._certificate_authority_key_identifier(previous_certificate)
         if len(current_aki) == 0 or len(previous_aki) == 0:
@@ -3924,7 +4136,12 @@ class SgpLogic:
             return True
         try:
             root = crypto_x509.load_der_x509_certificate(root_der)
-            if self._certificate_subject_key_identifier(root) not in self._configured_ci_pkids():
+            root_ski = self._certificate_subject_key_identifier(root)
+            if root_ski not in self._configured_ci_pkids():
+                return False
+            if not root_ski or self._certificate_authority_key_identifier(certificate) != root_ski:
+                return False
+            if not self._certificate_subject_key_identifier(certificate):
                 return False
             if certificate.issuer != root.subject:
                 return False
@@ -3933,6 +4150,45 @@ class SgpLogic:
             return True
         except Exception:
             return False
+
+    def _strict_rsp_certificate_validation(self) -> bool:
+        return bool(
+            os.environ.get("YGGDRASIM_SIM_CI_CERT_PATH", "").strip() or self._ci_certificate_der
+        )
+
+    @staticmethod
+    def _certificate_smdp_entity(certificate: crypto_x509.Certificate) -> str:
+        try:
+            names = certificate.extensions.get_extension_for_oid(
+                ExtensionOID.SUBJECT_ALTERNATIVE_NAME
+            ).value
+        except Exception:
+            return ""
+        identities = [
+            name.value.dotted_string
+            for name in names
+            if isinstance(name, crypto_x509.RegisteredID)
+        ]
+        return identities[0] if len(identities) == 1 else ""
+
+    @classmethod
+    def _rsp_certificate_valid(cls, certificate: crypto_x509.Certificate, role_oid: str) -> bool:
+        now = datetime.datetime.now(datetime.timezone.utc)
+        if not certificate.not_valid_before_utc <= now <= certificate.not_valid_after_utc:
+            return False
+        try:
+            key_usage = certificate.extensions.get_extension_for_oid(ExtensionOID.KEY_USAGE).value
+            policies = certificate.extensions.get_extension_for_oid(
+                ExtensionOID.CERTIFICATE_POLICIES
+            ).value
+        except Exception:
+            return False
+        policy_oids = {policy.policy_identifier.dotted_string for policy in policies}
+        return (
+            key_usage.digital_signature
+            and role_oid in policy_oids
+            and bool(cls._certificate_smdp_entity(certificate))
+        )
 
     def _build_euicc_signed1(
         self,
@@ -3985,9 +4241,49 @@ class SgpLogic:
         return members
 
     def _validate_configure_isdp_request(self, plaintext: bytes) -> None:
-        tag, _, _, end = read_tlv(plaintext, 0)
+        tag, body, _, end = read_tlv(plaintext, 0)
         if tag != bytes.fromhex("BF24") or end != len(plaintext):
             raise ValueError("Expected BF24 ConfigureISDPRequest.")
+        offset = 0
+        proprietary_data: bytes | None = None
+        while offset < len(body):
+            field_tag, field_value, _, next_offset = read_tlv(body, offset)
+            if field_tag != b"\xB8" or proprietary_data is not None:
+                raise ValueError("ConfigureISDPRequest contained an unsupported or duplicate field.")
+            proprietary_data = field_value
+            offset = next_offset
+        if proprietary_data is None:
+            return
+        encoded_sequence = tlv(b"\x30", proprietary_data)
+        if len(encoded_sequence) > 128:
+            raise BppIncorrectInputError("SM-DP+ proprietary data exceeds 128 encoded bytes.")
+        oid_tag, oid_value, _, oid_end = read_tlv(proprietary_data, 0)
+        if oid_tag != b"\x06" or not self._is_valid_der_oid(oid_value) or oid_end > len(proprietary_data):
+            raise ValueError("ConfigureISDPRequest proprietary data lacks a valid DP OID.")
+        offset = oid_end
+        while offset < len(proprietary_data):
+            _, _, _, next_offset = read_tlv(proprietary_data, offset)
+            if next_offset <= offset:
+                raise ValueError("ConfigureISDPRequest contains malformed proprietary data.")
+            offset = next_offset
+
+    @staticmethod
+    def _is_valid_der_oid(value: bytes) -> bool:
+        raw = bytes(value)
+        if not raw:
+            return False
+        offset = 0
+        while offset < len(raw):
+            if raw[offset] == 0x80:
+                return False
+            while offset < len(raw):
+                byte = raw[offset]
+                offset += 1
+                if byte & 0x80 == 0:
+                    break
+            else:
+                return False
+        return True
 
     def _parse_store_metadata_request(self, plaintext: bytes) -> dict[str, Any]:
         root_tag, root_value, _, end = read_tlv(plaintext, 0)
@@ -3999,6 +4295,8 @@ class SgpLogic:
             "profile_name": "",
             "profile_class": "operational",
             "notification_address": self._default_notification_address(),
+            "profile_owner": None,
+            "profile_policy_rules": [],
         }
         offset = 0
         while offset < len(root_value):
@@ -4011,17 +4309,108 @@ class SgpLogic:
                 result["profile_name"] = field_value.decode("utf-8", "ignore")
             elif field_tag == b"\x95":
                 class_map = {0: "test", 1: "provisioning", 2: "operational"}
-                result["profile_class"] = class_map.get(int.from_bytes(field_value, "big", signed=False), "operational")
+                if len(field_value) != 1:
+                    raise ValueError("StoreMetadataRequest has an invalid ProfileClass encoding.")
+                if field_value[0] not in class_map:
+                    raise BppUnsupportedProfileClassError(
+                        "StoreMetadataRequest selected an unsupported ProfileClass."
+                    )
+                result["profile_class"] = class_map[field_value[0]]
             elif field_tag == bytes.fromhex("B6"):
                 notification_address = self._parse_notification_configuration_info(field_value)
                 if len(notification_address) > 0:
                     result["notification_address"] = notification_address
+            elif field_tag == bytes.fromhex("B7"):
+                if result["profile_owner"] is not None:
+                    raise ValueError("StoreMetadataRequest contains duplicate ProfileOwner data.")
+                result["profile_owner"] = self._parse_profile_owner(field_value)
+            elif field_tag == bytes.fromhex("99"):
+                if result["profile_policy_rules"]:
+                    raise ValueError("StoreMetadataRequest contains duplicate ProfilePolicyRules data.")
+                result["profile_policy_rules"] = self._decode_named_bit_string(field_value)
             offset = next_offset
         if len(result["profile_name"]) == 0 and len(result["service_provider"]) > 0:
             result["profile_name"] = result["service_provider"]
         if len(result["iccid"]) == 0:
             raise ValueError("StoreMetadataRequest did not contain ICCID.")
+        self._validate_profile_owner_policy(
+            result["profile_owner"], result["profile_policy_rules"]
+        )
         return result
+
+    @staticmethod
+    def _parse_profile_owner(value: bytes) -> dict[str, bytes | None]:
+        owner: dict[str, bytes | None] = {"mcc_mnc": None, "gid1": None, "gid2": None}
+        offset = 0
+        while offset < len(value):
+            field_tag, field_value, _, next_offset = read_tlv(value, offset)
+            if field_tag == b"\x80" and owner["mcc_mnc"] is None and len(field_value) == 3:
+                owner["mcc_mnc"] = field_value
+            elif field_tag in (b"\x81", b"\x82"):
+                name = "gid1" if field_tag == b"\x81" else "gid2"
+                if owner[name] is not None:
+                    raise ValueError("ProfileOwner contains duplicate GID data.")
+                owner[name] = field_value
+            else:
+                raise ValueError("ProfileOwner contains an invalid OperatorId field.")
+            offset = next_offset
+        if owner["mcc_mnc"] is None:
+            raise ValueError("ProfileOwner does not contain a three-byte MCC/MNC.")
+        return owner
+
+    def _validate_profile_owner_policy(
+        self,
+        owner: dict[str, bytes | None] | None,
+        ppr_ids: list[int],
+    ) -> None:
+        if not ppr_ids:
+            return
+        if owner is None:
+            raise BppIncorrectInputError(
+                "ProfileOwner is required when ProfilePolicyRules are provided."
+            )
+        mcc_mnc = bytes(owner["mcc_mnc"] or b"")
+        if any(nibble == 0x0E for byte in mcc_mnc for nibble in (byte >> 4, byte & 0x0F)):
+            raise ValueError("ProfileOwner MCC/MNC cannot contain wildcard digits when PPRs are set.")
+        for ppr_id in ppr_ids:
+            matching_rules = [
+                rule
+                for rule in self.state.euicc_info.rules_authorisation_table
+                if ppr_id in rule.ppr_ids
+            ]
+            if not matching_rules or not any(
+                self._profile_owner_matches_operator(owner, operator)
+                for rule in matching_rules
+                for operator in rule.allowed_operators
+            ):
+                raise BppPolicyNotAllowedError(
+                    "ProfilePolicyRules are not authorised for the ProfileOwner."
+                )
+
+    @staticmethod
+    def _profile_owner_matches_operator(
+        owner: dict[str, bytes | None],
+        operator: Any,
+    ) -> bool:
+        owner_mcc_mnc = bytes(owner["mcc_mnc"] or b"")
+        allowed_mcc_mnc = bytes(operator.mcc_mnc)
+        if len(owner_mcc_mnc) != 3 or len(allowed_mcc_mnc) != 3:
+            return False
+        for owner_byte, allowed_byte in zip(owner_mcc_mnc, allowed_mcc_mnc, strict=True):
+            for owner_nibble, allowed_nibble in (
+                (owner_byte >> 4, allowed_byte >> 4),
+                (owner_byte & 0x0F, allowed_byte & 0x0F),
+            ):
+                if allowed_nibble != 0x0E and owner_nibble != allowed_nibble:
+                    return False
+        for key in ("gid1", "gid2"):
+            allowed_gid = getattr(operator, key)
+            owner_gid = owner[key]
+            if allowed_gid is None and owner_gid is not None:
+                return False
+            if allowed_gid not in (None, b"") and allowed_gid != owner_gid:
+                return False
+        return True
 
     def _parse_notification_configuration_info(self, value: bytes) -> str:
         notification_address = ""
@@ -4094,17 +4483,16 @@ class SgpLogic:
             )
         except ValueError as error:
             raise BppProfileInterpretationError(str(error)) from error
-        decoded_iccid = ""
-        if profile_image is not None:
-            decoded_iccid = str(profile_image.iccid or "").strip()
-        if len(requested_iccid) > 0 and len(decoded_iccid) > 0 and requested_iccid != decoded_iccid:
-            raise BppIccidMismatchError("StoreMetadata ICCID did not match decoded profile ICCID.")
-        if profile_image is None or not profile_image.nodes:
+        if profile_image is None:
             raise ValueError("Profile interpreter produced no filesystem image.")
-        effective_iccid = requested_iccid or decoded_iccid or self._next_generated_iccid()
+        iccid_node = self._find_profile_image_node(profile_image, ("MF", "EF.ICCID"))
+        if not requested_iccid or iccid_node is None or iccid_node.data != encode_iccid_ef(requested_iccid):
+            raise BppIccidMismatchError("StoreMetadata ICCID did not match EF.ICCID.")
+        self._validate_installed_profile_owner(profile_image, metadata.get("profile_owner"))
+        effective_iccid = requested_iccid
         if any(profile.iccid == effective_iccid for profile in self.state.profiles):
             raise BppDuplicateIccidError("Profile ICCID already exists on simulated eUICC.")
-        aid = self._next_generated_profile_aid()
+        aid = session.bpp_profile_aid or self._next_generated_profile_aid()
         if profile_image is not None:
             profile_image.iccid = effective_iccid
             profile_image.profile_name = str(profile_image.profile_name or "").strip() or profile_name
@@ -4139,8 +4527,37 @@ class SgpLogic:
         )
         self.state.profiles.append(profile)
         rebuild_runtime_filesystem(self.state)
-        self._sync_profile_store()
+        if not self._sync_profile_store():
+            self.state.profiles.remove(profile)
+            self.state.profile_state_consistent = False
+            raise ProfileInstallationStorageError("The installed profile could not be stored.")
         return profile
+
+    def _validate_installed_profile_owner(self, image: Any, owner: Any) -> None:
+        """Verify the metadata owner against the USIM files, per SGP.22 §5.5.5."""
+        if owner is None:
+            return
+        imsi_node = self._find_profile_image_node(image, ("MF", "ADF.USIM", "EF.IMSI"))
+        ust_node = self._find_profile_image_node(image, ("MF", "ADF.USIM", "EF.UST"))
+        imsi = decode_imsi_ef(imsi_node.data) if imsi_node is not None else ""
+        try:
+            plmn = dec_plmn(bytes(owner["mcc_mnc"]).hex())
+            prefix = plmn["mcc"] + plmn["mnc"]
+        except (KeyError, TypeError, ValueError):
+            raise BppIccidMismatchError("ProfileOwner MCC/MNC is invalid.") from None
+        if not imsi or not imsi.startswith(prefix) or ust_node is None:
+            raise BppIccidMismatchError("ProfileOwner does not match USIM identity files.")
+        ust = bytes(ust_node.data)
+        for key, service in (("gid1", 17), ("gid2", 18)):
+            index, bit = divmod(service - 1, 8)
+            available = index < len(ust) and bool(ust[index] & (1 << bit))
+            expected = owner.get(key)
+            node = self._find_profile_image_node(image, ("MF", "ADF.USIM", f"EF.{key.upper()}"))
+            if expected is None:
+                if available:
+                    raise BppIccidMismatchError("Unspecified ProfileOwner GID service is available.")
+            elif not available or node is None or bytes(node.data) != bytes(expected):
+                raise BppIccidMismatchError("ProfileOwner GID does not match USIM files.")
 
     def _upsert_profile_image_iccid(self, profile_image, iccid: str) -> None:
         iccid_node = self._find_profile_image_node(profile_image, ("MF", "EF.ICCID"))

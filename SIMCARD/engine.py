@@ -22,6 +22,7 @@ from SIMCARD.euicc_store import (
 from SIMCARD.etsi_fs import EtsiFileSystem, build_default_state, rebuild_runtime_filesystem
 from SIMCARD.gp import GpLogic
 from SIMCARD.identity import IdentityLogic
+from SIMCARD.install_transaction import recover_install_transaction
 from SIMCARD.isdr_config import load_isdr_config_into_state
 from SIMCARD.naa import NaaLogic
 from SIMCARD.profile_store import (
@@ -39,7 +40,7 @@ from SIMCARD.scp03 import Scp03CardLogic
 from SIMCARD.scp80 import Scp80Logic
 from SIMCARD.sgp import SgpLogic
 from SIMCARD.toolkit import ToolkitLogic
-from SIMCARD.utils import ApduLengthError, parse_apdu
+from SIMCARD.utils import ApduLengthError, parse_apdu, read_tlv
 from yggdrasim_common.card_backend import (
     get_sim_eim_identity_path,
     get_sim_euicc_store_root,
@@ -161,6 +162,14 @@ class SimulatedSimCardEngine:
             self.state.profile_store_path = selected_profile_store_override
         else:
             self.state.profile_store_path = default_profile_store_path(self.state.euicc_store_path)
+        try:
+            recover_install_transaction(self.state)
+        except Exception:
+            recovery_failed = True
+        else:
+            recovery_failed = False
+        if recovery_failed:
+            raise RuntimeError("The incomplete installation could not be recovered.")
         self._load_or_seed_euicc_store()
         self._load_or_seed_profile_store()
         selected_quirks_path = str(quirks_path or "").strip() or get_sim_quirks_path()
@@ -204,7 +213,11 @@ class SimulatedSimCardEngine:
                 return
             self._seed_euicc_store_after_init = True
         except Exception:
-            return
+            load_failed = True
+        else:
+            load_failed = False
+        if load_failed:
+            raise RuntimeError("The eUICC state store could not be loaded.")
 
     def _load_or_seed_profile_store(self) -> None:
         store_path = str(self.state.profile_store_path or "").strip()
@@ -942,6 +955,12 @@ class SimulatedSimCardEngine:
             self.state.store_data_expected_block = 0
         before_snapshot = self._card_reread_snapshot()
         result = self.sgp.handle_store_data(normalized)
+        if p1 == 0x90 and normalized[:2] in {
+            bytes.fromhex("BF31"),
+            bytes.fromhex("BF32"),
+            bytes.fromhex("BF33"),
+        }:
+            result = self._profile_management_case3_result(normalized, result)
         if self.sgp.has_pending_profile_state_change:
             try:
                 self.toolkit.queue_refresh(source="sgp-profile-state-change")
@@ -955,6 +974,40 @@ class SimulatedSimCardEngine:
             before_snapshot=before_snapshot,
         )
         return result
+
+    @staticmethod
+    def _profile_management_case3_result(
+        command: bytes, result: ApduResult
+    ) -> ApduResult:
+        """Apply SGP.22 v2.7 §§5.7.16–5.7.18 Case 3 status-word mapping."""
+        response, sw1, sw2 = result
+        if (sw1, sw2) != (0x90, 0x00):
+            return result
+        try:
+            response_tag, body, _, response_end = read_tlv(response, 0)
+            result_tag, result_value, _, body_end = read_tlv(body, 0)
+        except ValueError:
+            return b"", 0x6F, 0x00
+        if (
+            response_end != len(response)
+            or response_tag != command[:2]
+            or result_tag != b"\x80"
+            or body_end != len(body)
+            or len(result_value) != 1
+        ):
+            return b"", 0x6F, 0x00
+        result_code = result_value[0]
+        status_words = {
+            0: (0x90, 0x00),
+            1: (0x6A, 0x82),
+            2: (0x69, 0x85),
+            3: (0x69, 0x85),
+            4: (0x69, 0x85),
+            5: (0x93, 0x00),
+            127: (0x6F, 0x00),
+        }
+        status = status_words.get(result_code, (0x6F, 0x00))
+        return b"", status[0], status[1]
 
     def _maybe_queue_refresh_after_store_data(
         self,

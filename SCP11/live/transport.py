@@ -436,7 +436,9 @@ class PcscApduChannel:
             current_p1 = p1
             if not is_last_chunk:
                 current_p1 = 0x11
-            apdu = bytes([cla, ins, current_p1, block, len(chunk)]) + chunk
+            # SGP.22 v2.7 §5.7.2 Table 47 defines short STORE DATA as
+            # CLA INS P1 P2 Lc Data Le, with Le='00'.
+            apdu = bytes([cla, ins, current_p1, block, len(chunk)]) + chunk + b"\x00"
             if self._raw_apdu_logging:
                 print(f"  > Block {block:02X} (Len={len(chunk)}) P1={current_p1:02X}")
             response = self.send(apdu, f"{log_name} [Block {block}]")

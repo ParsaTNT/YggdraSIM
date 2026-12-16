@@ -72,6 +72,7 @@ try:
     from .pysim_support import (
         decode_certificate,
         decode_authenticate_server_response,
+        decode_rsp_type,
         decode_initialise_secure_channel_request as decode_initialise_secure_channel_request_pysim,
         decode_list_notification_response,
         decode_pending_notification,
@@ -109,6 +110,7 @@ except ImportError:
     from pysim_support import (
         decode_certificate,
         decode_authenticate_server_response,
+        decode_rsp_type,
         decode_initialise_secure_channel_request as decode_initialise_secure_channel_request_pysim,
         decode_list_notification_response,
         decode_pending_notification,
@@ -123,6 +125,14 @@ except ImportError:
     )
 
 
+class ServerAddressMismatchError(ValueError):
+    """The signed server address does not match the requested target."""
+
+
+class ISDRSelectionError(RuntimeError):
+    """The LPA could not select ISD-R before starting an RSP procedure."""
+
+
 class SGP22Orchestrator:
     """Phase-based SCP11/SGP.22 orchestration with pluggable transport/provider."""
 
@@ -130,6 +140,7 @@ class SGP22Orchestrator:
     CANCEL_SESSION_REASON_POSTPONED = 1
     CANCEL_SESSION_REASON_TIMEOUT = 2
     CANCEL_SESSION_REASON_PPR_NOT_ALLOWED = 3
+    CANCEL_SESSION_REASON_METADATA_MISMATCH = 4
 
     def __init__(self, cfg: Any, apdu_channel: Any, profile_provider: Optional[Any] = None):
         self.cfg = cfg
@@ -660,23 +671,12 @@ class SGP22Orchestrator:
             # Still no logical channel — fall back to basic.
             self._select_isd_r("INIT: SELECT ISD-R")
             return
-        # Fresh init: reset per-flow state and start the one-time
-        # handshake (TERMINAL CAPABILITY + logical channel bootstrap).
+        # Fresh init: reset per-flow state, establish a logical channel,
+        # and select ISD-R before sending any further eUICC command.
         self._es10b_logical_channel = 0
-        # TS 102 221 §11.1.19 TERMINAL CAPABILITY: declare eUICC support
-        # (tag 0x84) on the very first call. Some eUICC stacks gate ES10
-        # STORE DATA on the eUICC bit and latch the first TERMINAL
-        # CAPABILITY they receive.
-        try:
-            self.apdu_channel.send(
-                bytes.fromhex("80AA000005A903840101"),
-                "INIT: TERMINAL CAPABILITY",
-            )
-        except IOError:
-            pass
         # Open a logical channel and SELECT ISD-R on it FIRST, before
-        # ISD-R is ever selected on the basic channel. Selecting ISD-R
-        # on the basic channel first binds the AID to channel 0 and
+        # any other eUICC command, as required by SGP.22 §5.7.1. Selecting
+        # ISD-R on the basic channel first binds the AID to channel 0 and
         # causes subsequent MANAGE CHANNEL OPEN + SELECT ISD-R on the
         # supplementary channel to fail with 6999 (command not allowed).
         # When the logical-channel bootstrap succeeds, all ES10b traffic
@@ -693,16 +693,88 @@ class SGP22Orchestrator:
         # select ISD-R on the basic channel as a fallback.
         if self._es10b_logical_channel == 0:
             self._select_isd_r("INIT: SELECT ISD-R")
+        # TERMINAL CAPABILITY declares eUICC support (tag 0x84). Some
+        # eUICC stacks gate ES10 STORE DATA on this bit and latch the first
+        # TERMINAL CAPABILITY received. Send it only after ISD-R selection,
+        # on the same logical channel used for that selection.
+        cla = 0x80 | (self._es10b_logical_channel & 0x03)
+        try:
+            self.apdu_channel.send(
+                bytes([cla]) + bytes.fromhex("AA000005A903840101"),
+                "INIT: TERMINAL CAPABILITY",
+            )
+        except IOError:
+            pass
         self._phase_connect_complete = True
 
     def _select_isd_r(self, log_name: str) -> None:
         select_apdu = b"\x00\xA4\x04\x00" + bytes([len(self.cfg.AID_ISD_R)]) + self.cfg.AID_ISD_R
-        self.apdu_channel.send(select_apdu, log_name)
+        self._send_isd_r_select(select_apdu, log_name)
 
     def _select_isd_r_on_channel(self, channel_number: int, log_name: str) -> None:
         cla = channel_number & 0x03
         select_apdu = bytes([cla, 0xA4, 0x04, 0x00, len(self.cfg.AID_ISD_R)]) + self.cfg.AID_ISD_R
-        self.apdu_channel.send(select_apdu, log_name)
+        self._send_isd_r_select(select_apdu, log_name)
+
+    def _send_isd_r_select(self, select_apdu: bytes, log_name: str) -> None:
+        try:
+            response = self.apdu_channel.send(select_apdu, log_name)
+            self._record_selected_isdr_svn(response)
+        except Exception:
+            raise ISDRSelectionError("The eUICC ISD-R selection failed.") from None
+
+    def _record_selected_isdr_svn(self, response: bytes) -> None:
+        """Parse SGP.22 §5.7.1 SVN from the selected ISD-R FCI, if present."""
+        self.state.selected_isdr_svn = b""
+        if not response:
+            return
+
+        tag, body, _raw, end = self._read_tlv(response, 0)
+        if tag != b"\x6F" or end != len(response):
+            raise ValueError("ISD-R SELECT returned malformed FCI data.")
+
+        selected_aid = None
+        svn = None
+        offset = 0
+        while offset < len(body):
+            tag, value, _raw, offset = self._read_tlv(body, offset)
+            if tag == b"\x84":
+                if selected_aid is not None:
+                    raise ValueError("ISD-R SELECT FCI contains a duplicate AID.")
+                selected_aid = value
+            elif tag == b"\xE0":
+                inner_offset = 0
+                while inner_offset < len(value):
+                    inner_tag, inner_value, _inner_raw, inner_offset = self._read_tlv(
+                        value, inner_offset
+                    )
+                    if inner_tag == b"\x82":
+                        if svn is not None or len(inner_value) != 3:
+                            raise ValueError("ISD-R SELECT FCI contains an invalid SVN.")
+                        svn = inner_value
+
+        if selected_aid is not None and selected_aid != bytes(self.cfg.AID_ISD_R):
+            raise ValueError("ISD-R SELECT FCI identifies a different application.")
+        self.state.selected_isdr_svn = svn or b""
+
+    def _validate_euicc_info1_svn(self, euicc_info1: bytes) -> None:
+        selected_svn = self.state.selected_isdr_svn
+        if not selected_svn:
+            return
+
+        tag, body, _raw, end = self._read_tlv(euicc_info1, 0)
+        if tag != b"\xBF\x20" or end != len(euicc_info1):
+            raise ValueError("GetEuiccInfo1 returned malformed data after ISD-R selection.")
+        svn = None
+        offset = 0
+        while offset < len(body):
+            field_tag, field_value, _field_raw, offset = self._read_tlv(body, offset)
+            if field_tag == b"\x82":
+                if svn is not None or len(field_value) != 3:
+                    raise ValueError("GetEuiccInfo1 contains an invalid SVN.")
+                svn = field_value
+        if svn is None or svn != selected_svn:
+            raise ValueError("ISD-R SELECT SVN does not match GetEuiccInfo1.")
 
     def _logical_es10b_enabled(self) -> bool:
         return bool(getattr(self.cfg, "ES10B_USE_LOGICAL_CHANNEL", False))
@@ -717,8 +789,8 @@ class SGP22Orchestrator:
         if self._logical_es10b_enabled() is False:
             return
 
-        # TERMINAL CAPABILITY is now sent once at ``_phase_connect`` with
-        # the minimal eUICC-support body. Re-issuing it here would be a
+        # TERMINAL CAPABILITY is sent once after ISD-R selection in
+        # ``_phase_connect``. Re-issuing it here would be a
         # duplicate per TS 102 221 §11.1.19, which strict eUICC stacks
         # reject; bootstrap proceeds straight to MANAGE CHANNEL.
         active_channel = 0
@@ -803,7 +875,9 @@ class SGP22Orchestrator:
         payload_length = len(payload)
         if payload_length > 0xFF:
             raise ValueError("ES10b StoreData payload exceeds short APDU length; use block chaining.")
-        return bytes([cla & 0xFF, 0xE2, p1 & 0xFF, p2 & 0xFF, payload_length]) + payload
+        # SGP.22 v2.7 §5.7.2 Table 47 defines short STORE DATA as
+        # CLA INS P1 P2 Lc Data Le, with Le='00'.
+        return bytes([cla & 0xFF, 0xE2, p1 & 0xFF, p2 & 0xFF, payload_length]) + payload + b"\x00"
 
     def _send_es10b_store_data_with_stk_mode(self, payload: bytes, log_name: str) -> bytes:
         # STK-mode last-resort path: cold-reset the transport, replay
@@ -2652,6 +2726,7 @@ class SGP22Orchestrator:
             "HANDSHAKE: GetEuiccInfo1",
             allow_stk_retry=True,
         )
+        self._validate_euicc_info1_svn(euicc_info1)
         self._phase_smdp_card_challenge()
 
         auth_seed = self._initiate_authentication_with_provider(
@@ -2721,6 +2796,21 @@ class SGP22Orchestrator:
                 raise RuntimeError("Provider initiateAuthentication response incomplete.")
             print("[*] Provider initiateAuthentication response incomplete, using local fallback.")
             return self._build_local_auth_seed(smdp_address=smdp_address)
+
+        try:
+            decoded_server_signed1 = decode_rsp_type("ServerSigned1", server_signed1_bytes)
+            signed_server_address = decoded_server_signed1["serverAddress"]
+            if hasattr(signed_server_address, "native"):
+                signed_server_address = signed_server_address.native
+        except (KeyError, TypeError, ValueError) as error:
+            raise ValueError("Provider initiateAuthentication serverSigned1 is invalid.") from error
+        if (
+            not isinstance(signed_server_address, str)
+            or signed_server_address.casefold() != smdp_address.casefold()
+        ):
+            raise ServerAddressMismatchError(
+                "SM-DP+ server address in serverSigned1 does not match the requested address."
+            )
 
         self._validate_provider_server_certificate(server_certificate_bytes, ci_pk_id)
         self.state.provider_transaction_id = provider_transaction_id
@@ -3051,6 +3141,9 @@ class SGP22Orchestrator:
             print("[*] Provider authenticateClient payload parse failed (invalid smdpCertificate), fallback to local signing.")
             return None
         self.state.provider_smdp_certificate = smdp_certificate_raw
+        self.state.profile_metadata = self._decode_string_payload(
+            authenticate_response.profile_metadata or ""
+        )
         try:
             return PayloadBuilder.build_prepare_download_remote(
                 smdp_signed2_der=smdp_signed2_raw,
@@ -3116,6 +3209,17 @@ class SGP22Orchestrator:
         except Exception as error:
             raise RuntimeError(f"Provider getBoundProfilePackage failed: {error}") from error
 
+        try:
+            bpp_profile_metadata = self._extract_bpp_store_metadata(
+                self._decode_string_payload(response.bound_profile_package)
+            )
+        except (TypeError, ValueError) as error:
+            self._cancel_metadata_mismatch()
+            raise RuntimeError("Bound Profile Package metadata is invalid.") from error
+        if not self.state.profile_metadata or self.state.profile_metadata != bpp_profile_metadata:
+            self._cancel_metadata_mismatch()
+            raise RuntimeError("Profile metadata mismatch between ES9 responses.")
+
         self.state.bpp_b64 = response.bound_profile_package
         self.state.bpp_bytes = self._decode_string_payload(response.bound_profile_package)
         if len(self.state.bpp_bytes) == 0:
@@ -3127,6 +3231,38 @@ class SGP22Orchestrator:
         if len(structure_summary) > 0:
             print(f"[*] BPP structure: {structure_summary}")
         return True
+
+    def _extract_bpp_store_metadata(self, bpp_bytes: bytes) -> bytes:
+        root_tag, root_value, _, _ = self._read_tlv(bpp_bytes, 0)
+        if root_tag != bytes.fromhex("BF36"):
+            raise ValueError("Bound Profile Package has an invalid root tag.")
+
+        offset = 0
+        while offset < len(root_value):
+            tag, value, _, offset = self._read_tlv(root_value, offset)
+            if tag != b"\xA1":
+                continue
+            metadata_parts = []
+            child_offset = 0
+            while child_offset < len(value):
+                child_tag, child_value, _, child_offset = self._read_tlv(value, child_offset)
+                if child_tag != b"\x88" or len(child_value) <= 8:
+                    raise ValueError("Bound Profile Package StoreMetadata segment is invalid.")
+                metadata_parts.append(child_value[:-8])
+            if not metadata_parts:
+                raise ValueError("Bound Profile Package has no StoreMetadata data.")
+            return b"".join(metadata_parts)
+        raise ValueError("Bound Profile Package has no StoreMetadata section.")
+
+    def _cancel_metadata_mismatch(self) -> None:
+        cancel_response = self._send_cancel_session_request(
+            reason=self.CANCEL_SESSION_REASON_METADATA_MISMATCH
+        )
+        request = CancelSessionRequest(
+            transaction_id=self._encode_transaction_id(self.state.transaction_id),
+            cancel_session_response=self._b64encode(cancel_response),
+        )
+        self.profile_provider.cancel_session(request)
 
     def _parse_prepare_download_response(self, data: bytes) -> None:
         if len(data) < 3 or data[:2] != b"\xBF\x21":
@@ -4695,7 +4831,8 @@ class SGP22Orchestrator:
             p1 = 0x11
             if is_last_chunk:
                 p1 = 0x91
-            apdu = bytes([cla, 0xE2, p1, block & 0xFF, len(chunk)]) + chunk
+            # SGP.22 v2.7 §5.7.2 Table 47 requires Le='00' on each STORE DATA APDU.
+            apdu = bytes([cla, 0xE2, p1, block & 0xFF, len(chunk)]) + chunk + b"\x00"
             print(f"  > Block {block:02X} (Len={len(chunk)}) P1={p1:02X}")
             response = self.apdu_channel.send(apdu, f"{log_name} [Block {block}]")
             block += 1

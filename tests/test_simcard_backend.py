@@ -28,6 +28,7 @@ from SIMCARD.bsp import BspInstance
 from SIMCARD.engine import SimulatedSimCardEngine
 from SIMCARD.etsi_fs import next_generated_profile_aid
 from SIMCARD.profile_import import import_profile_artifact
+from SIMCARD.sgp import SgpLogic
 from SIMCARD.toolkit import REFRESH_COMMAND
 from SIMCARD.utils import encode_iccid_ef, encode_imsi_ef
 from SCP03.config import Config
@@ -379,7 +380,9 @@ def transmit_wrapped(connection, session: Scp03Session, apdu_hex: str) -> tuple[
     return session.unwrap_response(bytes(data), sw1, sw2), sw1, sw2
 
 
-def build_self_signed_cert_and_key(common_name: str) -> tuple[bytes, ec.EllipticCurvePrivateKey]:
+def build_self_signed_cert_and_key(
+    common_name: str, *, smdp_oid: str | None = None
+) -> tuple[bytes, ec.EllipticCurvePrivateKey]:
     private_key = ec.generate_private_key(ec.SECP256R1())
     name = crypto_x509.Name(
         [
@@ -389,7 +392,7 @@ def build_self_signed_cert_and_key(common_name: str) -> tuple[bytes, ec.Elliptic
         ]
     )
     now = datetime.datetime.now(datetime.timezone.utc)
-    certificate = (
+    builder = (
         crypto_x509.CertificateBuilder()
         .subject_name(name)
         .issuer_name(name)
@@ -397,8 +400,15 @@ def build_self_signed_cert_and_key(common_name: str) -> tuple[bytes, ec.Elliptic
         .serial_number(crypto_x509.random_serial_number())
         .not_valid_before(now - datetime.timedelta(days=1))
         .not_valid_after(now + datetime.timedelta(days=365))
-        .sign(private_key, hashes.SHA256())
     )
+    if smdp_oid is not None:
+        builder = builder.add_extension(
+            crypto_x509.SubjectAlternativeName(
+                [crypto_x509.RegisteredID(crypto_x509.ObjectIdentifier(smdp_oid))]
+            ),
+            critical=False,
+        )
+    certificate = builder.sign(private_key, hashes.SHA256())
     return certificate.public_bytes(serialization.Encoding.DER), private_key
 
 
@@ -502,6 +512,7 @@ def build_prepare_download_payload(
     cert_der: bytes,
     cert_private_key: ec.EllipticCurvePrivateKey,
     smdp_signed2_raw: bytes | None = None,
+    hash_cc: bytes | None = None,
     signature_override: bytes | None = None,
 ) -> bytes:
     signed2 = (
@@ -515,7 +526,10 @@ def build_prepare_download_payload(
         if signature_override is not None
         else ecdsa_raw_signature(cert_private_key, signed_material)
     )
-    return wrap_tlv("BF21", signed2 + wrap_tlv("5F37", signature) + bytes(cert_der))
+    payload = signed2 + wrap_tlv("5F37", signature)
+    if hash_cc is not None:
+        payload += wrap_tlv(b"\x04", hash_cc)
+    return wrap_tlv("BF21", payload + bytes(cert_der))
 
 
 def build_signed_bpp_segments(
@@ -695,6 +709,135 @@ class SimulatedConnectionTests(unittest.TestCase):
         self.assertEqual(parsed["initialMacChainingValue"], initial_mcv)
         self.assertEqual(parsed["ppkEnc"], ppk_enc)
         self.assertEqual(parsed["ppkCmac"], ppk_cmac)
+
+    def test_sgp_replace_session_keys_rejects_encryption_key_with_wrong_length(self) -> None:
+        old_keys = (bytes(range(16)), bytes(range(16, 32)), bytes(range(32, 48)))
+        invalid_replacements = {
+            "encryption": (bytes(range(15)), old_keys[1]),
+            "mac": (old_keys[0], bytes(range(15))),
+        }
+        for key_type, (ppk_enc, ppk_cmac) in invalid_replacements.items():
+            with self.subTest(key_type=key_type):
+                engine = SimulatedSimCardEngine()
+                session = engine.state.sgp_session
+                session.prepare_download_done = True
+                session.bpp_bsp = BspInstance(*old_keys)
+                replacement = wrap_tlv(
+                    "BF26",
+                    wrap_tlv(b"\x80", old_keys[2])
+                    + wrap_tlv(b"\x81", ppk_enc)
+                    + wrap_tlv(b"\x82", ppk_cmac),
+                )
+                protected = BspInstance(*old_keys).encrypt_and_mac_one(0x87, replacement)
+                payload = wrap_tlv("A2", protected)
+
+                response, sw1, sw2 = self._transmit_store_data_to_engine(engine, payload)
+
+                self.assertEqual((sw1, sw2), (0x90, 0x00))
+                self.assertTrue(response.startswith(bytes.fromhex("bf37")))
+                self.assertIsNot(engine.state.sgp_session, session)
+
+    def test_bpp_configure_isdp_validates_proprietary_data_and_reserves_aid(self) -> None:
+        engine = SimulatedSimCardEngine()
+        session = engine.state.sgp_session
+        session.prepare_download_done = True
+        session.bpp_bsp = BspInstance(bytes(range(16)), bytes(range(16, 32)), bytes(range(32, 48)))
+        proprietary_data = wrap_tlv("06", bytes.fromhex("2a03"))
+        request = wrap_tlv("BF24", wrap_tlv("B8", proprietary_data))
+        protected = BspInstance(
+            bytes(range(16)), bytes(range(16, 32)), bytes(range(32, 48))
+        ).encrypt_and_mac_one(0x87, request)
+
+        response, sw1, sw2 = self._transmit_store_data_to_engine(
+            engine, wrap_tlv("A0", protected)
+        )
+
+        self.assertEqual((sw1, sw2), (0x90, 0x00))
+        self.assertEqual(response, b"")
+        self.assertEqual(engine.state.sgp_session.bpp_configure_isdp_request, request)
+        self.assertTrue(engine.state.sgp_session.bpp_profile_aid)
+
+    def test_bpp_configure_isdp_rejects_proprietary_data_over_128_bytes(self) -> None:
+        engine = SimulatedSimCardEngine()
+        session = engine.state.sgp_session
+        session.prepare_download_done = True
+        session.smdp_certificate, _ = build_self_signed_cert_and_key(
+            "Configure ISDP DPpb", smdp_oid="2.999.10"
+        )
+        session.bpp_bsp = BspInstance(bytes(range(16)), bytes(range(16, 32)), bytes(range(32, 48)))
+        proprietary_data = wrap_tlv("06", bytes.fromhex("2a03")) + wrap_tlv(
+            "a5", b"x" * 125
+        )
+        request = wrap_tlv("BF24", wrap_tlv("B8", proprietary_data))
+        protected = BspInstance(
+            bytes(range(16)), bytes(range(16, 32)), bytes(range(32, 48))
+        ).encrypt_and_mac_one(0x87, request)
+
+        response, sw1, sw2 = self._transmit_store_data_to_engine(
+            engine, wrap_tlv("A0", protected)
+        )
+
+        self.assertEqual((sw1, sw2), (0x90, 0x00))
+        self.assertTrue(response.startswith(bytes.fromhex("bf37")))
+        self.assertFalse(engine.state.sgp_session.prepare_download_done)
+
+    def test_bpp_store_metadata_rejects_duplicate_class_and_missing_owner(self) -> None:
+        from SIMCARD.state import SimProfileEntry
+
+        old_keys = (bytes(range(16)), bytes(range(16, 32)), bytes(range(32, 48)))
+        rows = {
+            "duplicate_iccid": (
+                "89881111111111111177",
+                b"\x02",
+                None,
+            ),
+            "unsupported_class": (
+                "89881111111111111185",
+                b"\x03",
+                None,
+            ),
+            "ppr_missing_owner": (
+                "89881111111111111185",
+                b"\x02",
+                b"\x00\x80",
+            ),
+        }
+        for case, (iccid, profile_class, ppr) in rows.items():
+            with self.subTest(case=case):
+                engine = SimulatedSimCardEngine()
+                session = engine.state.sgp_session
+                session.prepare_download_done = True
+                session.smdp_certificate, _ = build_self_signed_cert_and_key(
+                    "Store Metadata DPpb", smdp_oid="2.999.10"
+                )
+                session.bpp_bsp = BspInstance(*old_keys)
+                if case == "duplicate_iccid":
+                    engine.state.profiles.append(
+                        SimProfileEntry(
+                            aid="A0000005591010FFFFFFFF8900000001",
+                            iccid=iccid,
+                            state="disabled",
+                            profile_class="operational",
+                        )
+                    )
+                fields = (
+                    wrap_tlv("5A", encode_iccid_ef(iccid))
+                    + wrap_tlv("91", b"Falcon Test")
+                    + wrap_tlv("92", b"M1 Profile")
+                    + wrap_tlv("95", profile_class)
+                )
+                if ppr is not None:
+                    fields += wrap_tlv("99", ppr)
+                request = wrap_tlv("BF25", fields)
+                protected = BspInstance(*old_keys).mac_only_one(0x88, request)
+
+                response, sw1, sw2 = self._transmit_store_data_to_engine(
+                    engine, wrap_tlv("A1", protected)
+                )
+
+                self.assertEqual((sw1, sw2), (0x90, 0x00))
+                self.assertTrue(response.startswith(bytes.fromhex("bf37")))
+                self.assertFalse(engine.state.sgp_session.prepare_download_done)
 
     def test_default_dp_and_eim_config_mutations_queue_card_reread_refresh(self) -> None:
         engine = SimulatedSimCardEngine()
@@ -968,6 +1111,29 @@ class SimulatedConnectionTests(unittest.TestCase):
             self.assertTrue(prepare_response.startswith(bytes.fromhex("BF21")))
             self.assertGreater(len(find_first_tlv(prepare_response, "5F49")), 0)
 
+    def test_prepare_download_hash_cc_uses_universal_octet_string_tag(self) -> None:
+        transaction_id = bytes.fromhex("30415263748596A7B8C9DAEBFC0D1E2F")
+        signing_key = ec.generate_private_key(ec.SECP256R1())
+        hash_cc = bytes.fromhex("D25889EB80661797AB888BA20E60DE55F5CA309FF1D55151C09A15521BCA684E")
+        smdp_signed2 = wrap_tlv(
+            b"\x30", wrap_tlv(b"\x80", transaction_id) + wrap_tlv(b"\x01", b"\xFF")
+        )
+        payload = build_prepare_download_payload(
+            transaction_id=transaction_id,
+            euicc_signature1=b"\x11" * 64,
+            cert_der=wrap_tlv(b"\x30", b"\x00"),
+            cert_private_key=signing_key,
+            smdp_signed2_raw=smdp_signed2,
+            hash_cc=hash_cc,
+        )
+        logic = object.__new__(SgpLogic)
+        parsed = logic._parse_prepare_download_request(payload)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["hash_cc"], hash_cc)
+
+        context_tag_hash = payload.replace(b"\x04\x20" + hash_cc, b"\x81\x20" + hash_cc)
+        self.assertIsNone(logic._parse_prepare_download_request(context_tag_hash))
+
     def test_get_eid_rejects_empty_and_unsupported_tag_lists(self) -> None:
         with mock.patch.dict(os.environ, {CARD_BACKEND_ENV: "sim"}, clear=False):
             connection = create_card_connection(reader_index=0)
@@ -1139,6 +1305,35 @@ class SimulatedConnectionTests(unittest.TestCase):
         self.assertEqual((sw1, sw2), (0x90, 0x00))
         self.assertEqual(init_data[10], 0x31)
 
+    def test_isdr_select_fci_contains_sgp22_version_template(self) -> None:
+        config_path = Path(self._temp_dir.name) / "isdr-svn-config.json"
+        config_path.write_text(
+            json.dumps({"eid": "89044045930000000000001492294499"}),
+            encoding="utf-8",
+        )
+        engine = SimulatedSimCardEngine(
+            isdr_config_path=str(config_path),
+            euicc_store_root=str(Path(self._temp_dir.name) / "euicc-svn"),
+            profile_store_path=str(Path(self._temp_dir.name) / "profiles-svn"),
+        )
+        engine.state.euicc_info.info1_svn = bytes.fromhex("020700")
+
+        response, sw1, sw2 = engine.fs.select(bytes.fromhex(ISDR_AID))
+
+        self.assertEqual((sw1, sw2), (0x90, 0x00))
+        outer_tag, _outer_body, _, outer_end = read_tlv(response)
+        self.assertEqual(outer_tag, b"\x6F")
+        self.assertEqual(outer_end, len(response))
+        template = find_first_tlv(response, "E0")
+        self.assertEqual(extract_nested_tlv_value(response, "E0", "82"), bytes.fromhex("020700"))
+        _, template_body, _, _ = read_tlv(template)
+        template_tags = []
+        offset = 0
+        while offset < len(template_body):
+            tag, _, _, offset = read_tlv(template_body, offset)
+            template_tags.append(tag.hex().upper())
+        self.assertEqual(template_tags, ["82"])
+
     def test_simulated_connection_supports_real_scp03_secure_channel(self) -> None:
         with mock.patch.dict(os.environ, {CARD_BACKEND_ENV: "sim"}, clear=False):
             connection = create_card_connection(reader_index=0)
@@ -1173,11 +1368,8 @@ class SimulatedConnectionTests(unittest.TestCase):
             self.assertEqual((sw1, sw2), (0x90, 0x00))
             detail_lines = build_euicc_info2_detail_lines(bytes(info2_response))
             validation_lines = build_euicc_info2_validation_lines(bytes(info2_response))
-            self.assertTrue(any(label == "IPA Mode" for _, label, _ in detail_lines))
-            self.assertTrue(any(label == "IoT Specific Info" for _, label, _ in detail_lines))
-            self.assertTrue(
-                any(label == "SGP.32 Validation" and value == "PASS" for _, label, value in validation_lines)
-            )
+            self.assertFalse(any(label in {"IPA Mode", "IoT Specific Info"} for _, label, _ in detail_lines))
+            self.assertFalse(any(label == "SGP.32 Validation" for _, label, _ in validation_lines))
 
             configured_response, sw1, sw2 = connection.transmit(list(bytes.fromhex("80E2910003BF3C00")))
             self.assertEqual((sw1, sw2), (0x90, 0x00))
@@ -1311,9 +1503,8 @@ metadata_overrides = {{
                 info2_response, sw1, sw2 = connection.transmit(list(bytes.fromhex("80E2910003BF2200")))
                 self.assertEqual((sw1, sw2), (0x90, 0x00))
                 detail_lines = build_euicc_info2_detail_lines(bytes(info2_response))
-                self.assertTrue(
-                    any(label == "IPA Mode" and "ipad" in value.lower() for _, label, value in detail_lines)
-                )
+                self.assertFalse(any(label == "IPA Mode" for _, label, _ in detail_lines))
+                self.assertFalse(any(label == "IoT Specific Info" for _, label, _ in detail_lines))
                 self.assertIn(bytes.fromhex(root_ci_pkid), bytes(info2_response))
 
                 configured_response, sw1, sw2 = connection.transmit(list(bytes.fromhex("80E2910003BF3C00")))
@@ -1831,7 +2022,8 @@ metadata_overrides = {{
                 extract_nested_tlv_value(bytes(info2_after_install), "84", "82"),
                 "big",
             )
-            self.assertGreater(installed_apps_after, installed_apps_before)
+            self.assertEqual(installed_apps_before, 0)
+            self.assertEqual(installed_apps_after, 0)
             self.assertLess(free_nvm_after, free_nvm_before)
 
             self._complete_queued_refresh(connection)
@@ -2304,7 +2496,9 @@ metadata_overrides = {{
 
                 transaction_id = bytes.fromhex("2233445566778899AABBCCDDEEFF0011")
                 server_address = "dpp1.esim.example.test"
-                cert_der, cert_private_key = build_self_signed_cert_and_key("Notification Target DPpb")
+                cert_der, cert_private_key = build_self_signed_cert_and_key(
+                    "Notification Target DPpb", smdp_oid="2.999.10"
+                )
                 auth_payload = build_authenticate_server_payload(
                     transaction_id=transaction_id,
                     euicc_challenge=extract_euicc_challenge(challenge),
@@ -2587,7 +2781,9 @@ metadata_overrides = {{
             self.assertEqual((sw1, sw2), (0x90, 0x00))
 
             transaction_id = bytes.fromhex("FFEEDDCCBBAA00998877665544332211")
-            cert_der, cert_private_key = build_self_signed_cert_and_key("Tamper DPpb")
+            cert_der, cert_private_key = build_self_signed_cert_and_key(
+                "Tamper DPpb", smdp_oid="2.999.10"
+            )
             auth_payload = build_authenticate_server_payload(
                 transaction_id=transaction_id,
                 euicc_challenge=extract_euicc_challenge(challenge),
@@ -2650,7 +2846,9 @@ metadata_overrides = {{
             self.assertEqual((sw1, sw2), (0x90, 0x00))
 
             transaction_id = bytes.fromhex("11223344556677889900AABBCCDDEEFF")
-            cert_der, cert_private_key = build_self_signed_cert_and_key("Duplicate ICCID DPauth")
+            cert_der, cert_private_key = build_self_signed_cert_and_key(
+                "Duplicate ICCID DPauth", smdp_oid="2.999.10"
+            )
             auth_payload = build_authenticate_server_payload(
                 transaction_id=transaction_id,
                 euicc_challenge=extract_euicc_challenge(challenge),
@@ -2687,13 +2885,13 @@ metadata_overrides = {{
             self.assertEqual((sw1, sw2), (0x90, 0x00))
             _, sw1, sw2 = send_store_data_payload(connection, bpp_segments["a0"])
             self.assertEqual((sw1, sw2), (0x90, 0x00))
-            _, sw1, sw2 = send_store_data_payload(connection, bpp_segments["a1"])
+            metadata_response, sw1, sw2 = send_store_data_payload(connection, bpp_segments["a1"])
             self.assertEqual((sw1, sw2), (0x90, 0x00))
 
-            result_response, sw1, sw2 = send_store_data_payload(connection, bpp_segments["a3"])
-            self.assertEqual((sw1, sw2), (0x90, 0x00))
-            result_code, result_detail = parse_profile_install_result(result_response)
-            self.assertEqual(result_code, 5)
+            # Duplicate ICCIDs are rejected as soon as StoreMetadata identifies
+            # the conflict; the failed BPP session must not continue into A3.
+            result_code, result_detail = parse_profile_install_result(metadata_response)
+            self.assertEqual(result_code, 2)
             self.assertEqual(result_detail, 9)
 
     def test_simulated_connection_rejects_bpp_iccid_mismatch(self) -> None:
@@ -2707,7 +2905,9 @@ metadata_overrides = {{
             self.assertEqual((sw1, sw2), (0x90, 0x00))
 
             transaction_id = bytes.fromhex("99AABBCCDDEEFF001122334455667788")
-            cert_der, cert_private_key = build_self_signed_cert_and_key("Mismatch ICCID DPauth")
+            cert_der, cert_private_key = build_self_signed_cert_and_key(
+                "Mismatch ICCID DPauth", smdp_oid="2.999.10"
+            )
             auth_payload = build_authenticate_server_payload(
                 transaction_id=transaction_id,
                 euicc_challenge=extract_euicc_challenge(challenge),

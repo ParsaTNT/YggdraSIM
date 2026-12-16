@@ -642,7 +642,83 @@ class LogicalChannelSelectFailureApduChannel(LogicalChannelCaptureApduChannel):
         return b""
 
 
+class AllIsdrSelectFailureApduChannel(LogicalChannelCaptureApduChannel):
+    def send(self, apdu: bytes, log_name: str) -> bytes:
+        self.send_calls.append((log_name, apdu))
+        if len(apdu) > 1 and apdu[1] == 0xA4:
+            raise IOError("APDU Failed: 6999")
+        if log_name == "INIT: OPEN LOGICAL CHANNEL":
+            return b"\x01"
+        return b""
+
+
 class LiveSplitTests(unittest.TestCase):
+    def test_single_es10b_store_data_apdu_includes_le(self) -> None:
+        apdu = SGP22Orchestrator._build_es10b_store_data_apdu(bytes.fromhex("BF4300"))
+
+        self.assertEqual(apdu, bytes.fromhex("80E2910003BF430000"))
+
+    def test_personalization_store_data_chunks_include_le(self) -> None:
+        class CaptureChannel:
+            def __init__(self):
+                self.calls = []
+
+            def send(self, apdu, log_name):
+                self.calls.append((apdu, log_name))
+                return b""
+
+        channel = CaptureChannel()
+        config = SimpleNamespace(ES10B_USE_LOGICAL_CHANNEL=False)
+        orchestrator = SGP22Orchestrator(config, channel)
+        payload = bytes.fromhex("04820101") + (b"\xA5" * 257)
+
+        with redirect_stdout(io.StringIO()):
+            orchestrator._send_personalization_store_data(
+                payload,
+                "synthetic BPP block",
+                chunk_size=0xFF,
+            )
+
+        self.assertEqual(len(channel.calls), 2)
+        apdus = [call[0] for call in channel.calls]
+        self.assertEqual([apdu[2] for apdu in apdus], [0x11, 0x91])
+        self.assertEqual([apdu[3] for apdu in apdus], [0, 1])
+        self.assertEqual([apdu[4] for apdu in apdus], [0xFF, 6])
+        self.assertEqual(b"".join(apdu[5:-1] for apdu in apdus), payload)
+        self.assertTrue(all(apdu[-1] == 0 for apdu in apdus))
+
+    def test_select_isdr_parses_euicc_svn_from_fci(self) -> None:
+        aid = bytes.fromhex("A0000005591010FFFFFFFF8900000100")
+        response = wrap_tlv(
+            "6F",
+            wrap_tlv("84", aid) + wrap_tlv("E0", wrap_tlv("82", bytes.fromhex("020700"))),
+        )
+
+        class SelectResponseChannel:
+            def send(self, _apdu: bytes, _label: str) -> bytes:
+                return response
+
+        config = SimpleNamespace(AID_ISD_R=aid, ES10B_USE_LOGICAL_CHANNEL=False)
+        orchestrator = SGP22Orchestrator(config, SelectResponseChannel())
+
+        orchestrator._select_isd_r("INIT: SELECT ISD-R")
+
+        self.assertEqual(orchestrator.state.selected_isdr_svn, bytes.fromhex("020700"))
+
+    def test_get_euicc_info1_svn_must_match_select_fci(self) -> None:
+        aid = bytes.fromhex("A0000005591010FFFFFFFF8900000100")
+        config = SimpleNamespace(AID_ISD_R=aid, ES10B_USE_LOGICAL_CHANNEL=False)
+        orchestrator = SGP22Orchestrator(config, MinimalApduChannel(b"", b"", b""))
+        orchestrator.state.selected_isdr_svn = bytes.fromhex("020700")
+
+        orchestrator._validate_euicc_info1_svn(
+            wrap_tlv("BF20", wrap_tlv("82", bytes.fromhex("020700")))
+        )
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            orchestrator._validate_euicc_info1_svn(
+                wrap_tlv("BF20", wrap_tlv("82", bytes.fromhex("020600")))
+            )
+
     def test_live_config_paths_resolve_inside_live_tree(self):
         cfg = LiveConfig()
         self.assertIn(os.path.join("Workspace", "SCP11", "live"), cfg.CERT_PATH_AUTH)
@@ -894,10 +970,14 @@ class LiveSplitTests(unittest.TestCase):
 
         call_names = [name for name, _ in apdu_channel.send_calls]
         self.assertIn("INIT: TERMINAL CAPABILITY", call_names)
-        self.assertEqual(
-            apdu_channel.send_calls[0][1],
-            bytes.fromhex("80AA000005A903840101"),
+        self.assertLess(
+            call_names.index("INIT: SELECT ISD-R"),
+            call_names.index("INIT: TERMINAL CAPABILITY"),
         )
+        terminal_capability = next(
+            apdu for name, apdu in apdu_channel.send_calls if name == "INIT: TERMINAL CAPABILITY"
+        )
+        self.assertEqual(terminal_capability, bytes.fromhex("80AA000005A903840101"))
 
     def test_live_phase_connect_bootstraps_logical_channel_when_enabled(self):
         apdu_channel = LogicalChannelCaptureApduChannel()
@@ -917,7 +997,10 @@ class LiveSplitTests(unittest.TestCase):
         self.assertIn("INIT: TERMINAL CAPABILITY", all_names)
         self.assertIn("INIT: OPEN LOGICAL CHANNEL", all_names)
         self.assertIn("INIT: SELECT ISD-R CH1", all_names)
-        self.assertEqual(apdu_channel.send_calls[0][1], bytes.fromhex("80AA000005A903840101"))
+        terminal_capability = next(
+            apdu for name, apdu in apdu_channel.send_calls if name == "INIT: TERMINAL CAPABILITY"
+        )
+        self.assertEqual(terminal_capability, bytes.fromhex("81AA000005A903840101"))
         open_channel_call = next(call for call in apdu_channel.send_calls if call[0] == "INIT: OPEN LOGICAL CHANNEL")
         self.assertEqual(open_channel_call[1], bytes.fromhex("0070000000"))
         select_isd_r_ch1_call = next(call for call in apdu_channel.send_calls if call[0] == "INIT: SELECT ISD-R CH1")
@@ -925,6 +1008,43 @@ class LiveSplitTests(unittest.TestCase):
         status_ch0_call = next(call for call in apdu_channel.send_calls if call[0] == "INIT: STATUS CH0")
         self.assertEqual(status_ch0_call[1], bytes.fromhex("80F2000C00"))
         self.assertNotIn("INIT: TERMINAL PROFILE CH1", all_names)
+
+    def test_live_phase_connect_selects_isdr_before_terminal_capability(self):
+        apdu_channel = LogicalChannelCaptureApduChannel()
+        orchestrator = SGP22Orchestrator(
+            cfg=SimpleNamespace(
+                AID_ISD_R=bytes.fromhex("A0000005591010FFFFFFFF8900000100"),
+                ES10B_USE_LOGICAL_CHANNEL=True,
+            ),
+            apdu_channel=apdu_channel,
+            profile_provider=None,
+        )
+
+        orchestrator._phase_connect()
+
+        call_names = [name for name, _ in apdu_channel.send_calls]
+        assert call_names.index("INIT: OPEN LOGICAL CHANNEL") < call_names.index(
+            "INIT: SELECT ISD-R CH1"
+        ) < call_names.index("INIT: TERMINAL CAPABILITY")
+
+    def test_live_phase_connect_surfaces_isdr_failure_before_terminal_capability(self):
+        apdu_channel = AllIsdrSelectFailureApduChannel()
+        orchestrator = SGP22Orchestrator(
+            cfg=SimpleNamespace(
+                AID_ISD_R=bytes.fromhex("A0000005591010FFFFFFFF8900000100"),
+                ES10B_USE_LOGICAL_CHANNEL=True,
+            ),
+            apdu_channel=apdu_channel,
+            profile_provider=None,
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "ISD-R selection failed"):
+            orchestrator._phase_connect()
+
+        call_names = [name for name, _ in apdu_channel.send_calls]
+        self.assertEqual(call_names.count("INIT: SELECT ISD-R CH1"), 1)
+        self.assertEqual(call_names.count("INIT: SELECT ISD-R"), 1)
+        self.assertNotIn("INIT: TERMINAL CAPABILITY", call_names)
 
     def test_live_phase_connect_closes_open_channel_after_failed_bootstrap(self):
         apdu_channel = LogicalChannelSelectFailureApduChannel()
@@ -1139,7 +1259,8 @@ class LiveSplitTests(unittest.TestCase):
         self.assertEqual(relay_calls[0][1][0], 0x80)
         self.assertEqual(relay_calls[0][1][1], 0xE2)
         self.assertEqual(relay_calls[0][1][2], 0x91)
-        self.assertEqual(relay_calls[0][1][5:], signed_package)
+        self.assertEqual(relay_calls[0][1][5:-1], signed_package)
+        self.assertEqual(relay_calls[0][1][-1], 0x00)
 
     def test_live_profile_state_package_chunks_large_signed_bf51(self):
         signed_package = wrap_tlv(
@@ -1186,7 +1307,8 @@ class LiveSplitTests(unittest.TestCase):
         self.assertEqual(relay_calls[-1][1][2], 0x91)
         self.assertEqual([call[1][3] for call in relay_calls], list(range(len(relay_calls))))
         self.assertTrue(all(call[1][4] <= 0xFF for call in relay_calls))
-        self.assertEqual(b"".join(call[1][5:] for call in relay_calls), signed_package)
+        self.assertEqual(b"".join(call[1][5:-1] for call in relay_calls), signed_package)
+        self.assertTrue(all(call[1][-1] == 0x00 for call in relay_calls))
 
     def test_live_eim_poll_request_uses_init_banner_metadata_cache(self):
         class NoReadApduChannel:

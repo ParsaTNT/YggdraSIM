@@ -4202,8 +4202,9 @@ class EtsiFileSystem:
 
         ISD-R / ECASD / MNO-SD SHALL respond to SELECT with an FCI (tag 6F)
         carrying at minimum the AID (84) and a proprietary A5 block with
-        9F65 (max buffer). ISD-R additionally advertises E0 (extended card
-        resources) and E1 (profile-installation result envelope size).
+        9F65 (max buffer). ISD-R additionally advertises the SGP.22 E0
+        proprietary template containing the supported SVN, and E1
+        (profile-installation result envelope size).
         """
         aid_hex = str(node.aid or "").strip().upper()
         body = tlv("84", bytes.fromhex(aid_hex))
@@ -4214,13 +4215,10 @@ class EtsiFileSystem:
 
         isdr_aid = str(self.state.isdr_aid or "").strip().upper()
         if aid_hex == isdr_aid:
-            ext = self.state.euicc_info.ext_card_resources
-            ext_payload = (
-                tlv("81", bytes([ext.system_apps_count & 0xFF]))
-                + tlv("82", ext.free_nvm.to_bytes(3, "big", signed=False))
-                + tlv("83", ext.free_ram.to_bytes(2, "big", signed=False))
-            )
-            body += tlv("E0", ext_payload)
+            svn = bytes(self.state.euicc_info.info1_svn)
+            if len(svn) != 3:
+                raise ValueError("ISD-R SVN must contain exactly three version bytes.")
+            body += tlv("E0", tlv("82", svn))
             body += tlv("E1", tlv("80", (0x06C0).to_bytes(2, "big", signed=False)))
 
         return tlv("6F", body)
